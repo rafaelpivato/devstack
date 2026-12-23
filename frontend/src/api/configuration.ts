@@ -88,6 +88,7 @@ export interface NetworkPreflight {
 export interface MCPStatus {
   gateway:"running"|"stopped";funnel:"enabled"|"disabled"|"unknown";
   url:string|null; private_url?:string|null; network_phase?:string; migration_required?:boolean; legacy_webhooks_active?:boolean; webhooks_enabled?:boolean;
+  private_apps_enabled?:boolean; public_apps_enabled?:boolean; private_apps_url?:string|null; public_apps_url?:string|null;
   request_pending:boolean; request_state:string; last_result:string|null; installed:boolean;
   network_preflight?:NetworkPreflight;
 }
@@ -111,3 +112,17 @@ export const decideMCPApproval=(id:string,action:"approve"|"deny")=>
     encodeURIComponent(id)+"/"+action,{method:"POST",body:{}});
 export const revokeMCPConnection=(id:string)=>
   apiRequest<{revoked:boolean}>("/api/v2/devstack/mcp/connections/"+encodeURIComponent(id),{method:"DELETE"});
+
+export interface HTTPSRoute {
+  route:string; service:string; port:number; public:boolean; body_limit:number; timeout:number;
+}
+export const readHTTPSRoutes=(id:string,signal?:AbortSignal)=>
+  apiRequest<{active:boolean;routes:HTTPSRoute[]}>(project(id)+"/https-routes",{signal});
+export const putHTTPSRoute=(id:string,row:HTTPSRoute)=>{
+  const {route,...body}=row;
+  return apiRequest<HTTPSRoute>(project(id)+"/https-routes/"+encodeURIComponent(route),{method:"PUT",body});
+};
+export const deleteHTTPSRoute=(id:string,route:string)=>
+  apiRequest<{removed:boolean}>(project(id)+"/https-routes/"+encodeURIComponent(route),{method:"DELETE"});
+export const requestHTTPSIngress=(action:"enable_private_apps"|"disable_private_apps"|"enable_public_apps"|"disable_public_apps")=>
+  apiRequest<{message:string;request_pending:true}>("/api/v2/devstack/mcp/"+action,{method:"POST",body:{}});

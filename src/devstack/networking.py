@@ -1,7 +1,7 @@
 """One root-owned desired-state reconciler for Tailscale Serve/Funnel.
 
-No daemon and no custom reverse proxy: existing root updater and a systemd
-oneshot timer call this module. Exact complete route maps only. Neither an
+The existing root updater and systemd oneshot timer call this module.
+The optional application proxies remain unprivileged loopback listeners. Exact complete route maps only. Neither an
 unknown handler nor the private dashboard can be published via Funnel.
 """
 from __future__ import annotations
@@ -28,6 +28,8 @@ LOCK_FILE = Path("/run/devstack-network-reconcile.lock")
 ENV_FILE = Path("/etc/devstack-public.env")
 PRIVATE = "http://127.0.0.1:8765"
 PUBLIC = "http://127.0.0.1:8768"
+PRIVATE_APPS = "http://127.0.0.1:8770"
+PRIVATE_APPS_UNIT = "/etc/systemd/system/devstack-private-apps.service"
 WEBHOOK_OLD = "http://127.0.0.1:8767"
 MCP_OLD = "http://127.0.0.1:8768"
 UNIT = "/etc/systemd/system/devstack-public.service"
@@ -63,6 +65,31 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 """
+PRIVATE_APPS_UNIT_BODY = """# Managed by DevStack v0.7+
+[Unit]
+Description=DevStack private project HTTPS ingress
+After=network.target devstack-control.service
+Requires=devstack-control.service
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=devstackpublic
+EnvironmentFile=-/etc/devstack-public.env
+ExecStart=/opt/devstack/current/venv/bin/python -m devstack.application_proxy
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+"""
 RECONCILE_UNIT = """# Managed by DevStack v0.7+
 [Unit]
 Description=Reconcile DevStack private and public Tailscale ingress
@@ -88,7 +115,7 @@ WantedBy=timers.target
 
 
 def expected(host: str, *, old_private=False, old_hooks=False, old_mcp=False,
-             new_private=False, public=False) -> dict:
+             new_private=False, public=False, private_apps=False) -> dict:
     tcp, web, funnel = {}, {}, {}
     def add(port, proxy, *, exposed=False):
         key = host + ":" + str(port)
@@ -106,6 +133,8 @@ def expected(host: str, *, old_private=False, old_hooks=False, old_mcp=False,
         add(10000, MCP_OLD, exposed=True)
     if public:
         add(443, PUBLIC, exposed=True)
+    if private_apps:
+        add(10000, PRIVATE_APPS)
     return {"TCP": tcp, "Web": web, "AllowFunnel": funnel}
 
 
@@ -115,6 +144,14 @@ def classify(host: str, raw: dict):
     actual = {key: raw.get(key) or {} for key in ("TCP", "Web", "AllowFunnel")}
     if any(not isinstance(v, dict) for v in actual.values()):
         raise MCPManagementError("unknown_tailscale_routes")
+    if private_apps_configured(host, actual):
+        trimmed = {k: dict(v) for k, v in actual.items()}
+        del trimmed["TCP"]["10000"]
+        del trimmed["Web"][host + ":10000"]
+        phase, hooks, mcp = classify(host, trimmed)
+        if phase not in ("private_ready", "new") or mcp:
+            raise MCPManagementError("unknown_tailscale_routes")
+        return phase, hooks, mcp
     if actual == expected(host):
         return ("empty", False, False)
     for old_mcp in (False, True):
@@ -128,6 +165,20 @@ def classify(host: str, raw: dict):
         if actual == expected(host, new_private=True, public=True, old_mcp=old_mcp):
             return ("new" if not old_mcp else "public_ready", False, old_mcp)
     raise MCPManagementError("unknown_tailscale_routes")
+
+
+def private_apps_configured(host, raw):
+    if not isinstance(raw, dict) or any(not isinstance(raw.get(k) or {}, dict)
+                                        for k in ("TCP", "Web", "AllowFunnel")):
+        return False
+    key = host + ":10000"
+    return ((raw.get("TCP") or {}).get("10000") == {"HTTPS": True}
+            and (raw.get("Web") or {}).get(key) == {"Handlers": {"/": {"Proxy": PRIVATE_APPS}}}
+            and key not in (raw.get("AllowFunnel") or {}))
+
+
+def _public_enabled(prefs):
+    return bool(prefs.get("mcp") or prefs.get("webhooks") or prefs.get("public_apps"))
 
 
 def state(host):
@@ -161,7 +212,7 @@ def repair_renamed_hostname(host: str) -> bool:
         if not isinstance(key, str) or ":" not in key:
             raise MCPManagementError("hostname_rebind_unrecognized")
         candidate, sep, port = key.rpartition(":")
-        if not sep or port not in ("443", "8443"):
+        if not sep or port not in ("443", "8443", "10000"):
             raise MCPManagementError("hostname_rebind_unrecognized")
         names.add(candidate)
     if len(names) != 1:
@@ -181,7 +232,7 @@ def repair_renamed_hostname(host: str) -> bool:
     prefs = read_preferences()
     # The old public visibility must agree with the persisted operator intent.
     # In particular NEVER introduce public :443 from an inactive preference.
-    if prefs is None or (phase == "new") != any(prefs.values()):
+    if prefs is None or (phase == "new") != _public_enabled(prefs):
         raise MCPManagementError("hostname_rebind_intent_mismatch")
 
     # No other DevStack writer can race us under network_lock. Refuse a
@@ -190,7 +241,8 @@ def repair_renamed_hostname(host: str) -> bool:
             "tailscale", "serve", "status", "--json") != raw:
         raise MCPManagementError("hostname_rebind_changed")
 
-    desired = expected(host, new_private=True, public=phase == "new")
+    desired = expected(host, new_private=True, public=phase == "new",
+                       private_apps=private_apps_configured(previous, raw))
     if desired["TCP"] != raw.get("TCP"):
         raise MCPManagementError("hostname_rebind_unrecognized")
     log_event("hostname_rebind_requested")
@@ -227,7 +279,8 @@ def read_preferences() -> dict | None:
         return None
     except (OSError, ValueError):
         raise MCPManagementError("preferences_invalid")
-    if (not isinstance(value, dict) or set(value) != {"mcp", "webhooks"}
+    if (not isinstance(value, dict) or not {"mcp", "webhooks"}.issubset(value)
+            or set(value) - {"mcp", "webhooks", "private_apps", "public_apps"}
             or any(type(v) is not bool for v in value.values())):
         raise MCPManagementError("preferences_invalid")
     return value
@@ -248,7 +301,9 @@ def _atomic(path: Path, content: str, mode=0o644):
 
 
 def write_preferences(settings: dict):
-    if set(settings) != {"mcp", "webhooks"} or any(type(v) is not bool for v in settings.values()):
+    if (not {"mcp", "webhooks"}.issubset(settings)
+            or set(settings) - {"mcp", "webhooks", "private_apps", "public_apps"}
+            or any(type(v) is not bool for v in settings.values())):
         raise MCPManagementError("preferences_invalid")
     # Public/private enablement bits contain no credentials; Web needs read-only
     # visibility without access to Tailscale's root-only identity pin.
@@ -293,7 +348,7 @@ def prepare():
         os.chown(path, 0, gid)
         os.chmod(path, 0o660)
     for name, body in (
-            (UNIT, PUBLIC_UNIT), (RECONCILER, RECONCILE_UNIT),
+            (UNIT, PUBLIC_UNIT), (PRIVATE_APPS_UNIT, PRIVATE_APPS_UNIT_BODY), (RECONCILER, RECONCILE_UNIT),
             (TIMER, RECONCILE_TIMER)):
         target = Path(name)
         if target.exists() and not target.read_text().startswith("# Managed by DevStack v0.7+"):
@@ -306,7 +361,8 @@ def prepare():
 def _public_env(host: str, prefs: dict) -> bool:
     value = ("DEVSTACK_MCP_PUBLIC_HOST=" + host + "\n"
              + "DEVSTACK_PUBLIC_MCP=" + str(int(prefs["mcp"])) + "\n"
-             + "DEVSTACK_PUBLIC_WEBHOOKS=" + str(int(prefs["webhooks"])) + "\n")
+             + "DEVSTACK_PUBLIC_WEBHOOKS=" + str(int(prefs["webhooks"])) + "\n"
+             + ("DEVSTACK_PUBLIC_APPLICATIONS=1\n" if prefs.get("public_apps") else ""))
     try:
         if ENV_FILE.read_text(encoding="utf-8") == value:
             return False
@@ -332,11 +388,55 @@ def _ready_public(host: str, prefs: dict):
         try:
             with urlopen("http://127.0.0.1:8768/healthz", timeout=1) as response:
                 if response.status == 200:
-                    return
+                    return changed
         except OSError:
             pass
         time.sleep(.2)
     raise MCPManagementError("public_listener_not_ready")
+
+
+def _reconcile_private_apps(host, prefs, env_changed):
+    raw = json_command("tailscale", "serve", "status", "--json")
+    classify(host, raw)
+    installed = private_apps_configured(host, raw)
+    if prefs.get("private_apps"):
+        run_command("systemctl", "enable", "devstack-private-apps.service", timeout=20)
+        try:
+            active = run_command("systemctl", "is-active", "devstack-private-apps.service").strip() == "active"
+        except MCPManagementError:
+            active = False
+        if env_changed or not active:
+            run_command("systemctl", "restart", "devstack-private-apps.service", timeout=40)
+        from urllib.request import urlopen
+        import time
+        for _ in range(30):
+            try:
+                with urlopen("http://127.0.0.1:8770/healthz", timeout=1) as response:
+                    if response.status == 200 and json.load(response).get("scope") == "private-project-ingress":
+                        break
+            except (OSError, ValueError, AttributeError):
+                pass
+            time.sleep(.2)
+        else:
+            raise MCPManagementError("private_apps_listener_not_ready")
+        if not installed:
+            run_command("tailscale", "serve", "--bg", "--https=10000", PRIVATE_APPS, timeout=45)
+            current = json_command("tailscale", "serve", "status", "--json")
+            classify(host, current)
+            if not private_apps_configured(host, current):
+                raise MCPManagementError("private_apps_route_unverified")
+    else:
+        if installed:
+            run_command("tailscale", "serve", "--https=10000", "off", timeout=30)
+            current = json_command("tailscale", "serve", "status", "--json")
+            classify(host, current)
+            if private_apps_configured(host, current):
+                raise MCPManagementError("private_apps_route_not_removed")
+        run_command("systemctl", "disable", "--now", "devstack-private-apps.service", timeout=35)
+        # Clear the explicit disabled checkpoint only after verified teardown.
+        if "private_apps" in prefs:
+            prefs.pop("private_apps")
+            write_preferences(prefs)
 
 
 def _finish_bootstrap():
@@ -414,14 +514,14 @@ def _reconcile_locked():
         # consolidated public service. Retire it before starting its successor.
         run_command("systemctl", "disable", "--now",
                     "devstack-mcp.service", timeout=35)
-        _ready_public(host, prefs)
-    if phase == "private_ready" and any(prefs.values()):
+        env_changed = _ready_public(host, prefs)
+    if phase == "private_ready" and _public_enabled(prefs):
         run_command("tailscale", "funnel", "--yes", "--bg",
                     "--https=443", PUBLIC, timeout=45)
         phase, _, old_mcp = state(host)
         if phase not in ("new", "public_ready"):
             raise MCPManagementError("public_443_unverified")
-    if phase in ("new", "public_ready") and not any(prefs.values()):
+    if phase in ("new", "public_ready") and not _public_enabled(prefs):
         run_command("tailscale", "funnel", "--https=443", "off", timeout=30)
         phase, _, old_mcp = state(host)
         if phase != "private_ready":
@@ -433,19 +533,26 @@ def _reconcile_locked():
             raise MCPManagementError("legacy_mcp_not_removed")
     if phase not in ("private_ready", "new"):
         raise MCPManagementError("network_migration_incomplete")
+    # Do not touch the optional listener on legacy/default installations.
+    if "private_apps" in prefs or private_apps_configured(host, json_command(
+            "tailscale", "serve", "status", "--json")):
+        _reconcile_private_apps(host, prefs, env_changed)
     _finish_bootstrap()
     log_event("network_reconciled")
     return "network_reconciled"
 
 
 def update_preferences(name: str, enabled: bool):
-    if name not in ("mcp", "webhooks") or type(enabled) is not bool:
+    if name not in ("mcp", "webhooks", "private_apps", "public_apps") or type(enabled) is not bool:
         raise MCPManagementError("invalid_action")
     with network_lock():
         current = read_preferences()
         if current is None:
             raise MCPManagementError("network_not_installed")
-        current[name] = enabled
+        if name == "public_apps" and not enabled:
+            current.pop(name, None)
+        else:
+            current[name] = enabled
         write_preferences(current)
         return _reconcile_locked()
 
@@ -455,20 +562,28 @@ def summary():
         # Status runs under the unprivileged Web identity. Do not read the
         # root-only PIN_FILE here; mutating reconcile() still requires it.
         host = hostname_from_status(json_command("tailscale", "status", "--json"))
-        phase, legacy_hooks, legacy_mcp = state(host)
+        raw = json_command("tailscale", "serve", "status", "--json")
+        phase, legacy_hooks, legacy_mcp = classify(host, raw)
         prefs = read_preferences()
         if prefs is None:
             prefs = {"mcp": legacy_mcp, "webhooks": legacy_hooks}
-        public_active = phase == "new" and any(prefs.values())
+        public_active = phase == "new" and _public_enabled(prefs)
         return {"phase": "new" if phase in ("new", "private_ready") else phase,
                 "public_active": public_active, "mcp": prefs["mcp"],
-                "webhooks": prefs["webhooks"], "private_url":
+                "webhooks": prefs["webhooks"],
+                "private_apps": bool(prefs.get("private_apps")),
+                "public_apps": bool(prefs.get("public_apps")),
+                "private_apps_url": f"https://{host}:10000" if prefs.get("private_apps")
+                    and private_apps_configured(host, raw) else None,
+                "public_apps_url": f"https://{host}" if prefs.get("public_apps") and public_active else None,
+                "private_url":
                 f"https://{host}:8443/" if phase not in ("legacy", "empty") else
                 f"https://{host}/", "url": f"https://{host}/mcp"
                 if prefs["mcp"] and public_active else None}
     except MCPManagementError:
         return {"phase": "unknown", "public_active": False, "mcp": False, "webhooks": False,
-                "private_url": None, "url": None}
+                "private_url": None, "url": None, "private_apps": False, "public_apps": False,
+                "private_apps_url": None, "public_apps_url": None}
 
 
 def main():

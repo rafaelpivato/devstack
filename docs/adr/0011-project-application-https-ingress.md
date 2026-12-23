@@ -1,0 +1,61 @@
+# ADR-0011: project-owned HTTPS routes
+
+Status: Proposed in #132 / v0.7.19.
+
+## Decision
+
+Keep ADR-0010's exact, root-owned network reconciliation and separately
+permissioned ingress socket. Tailscale Funnel :443 continues to forward to
+the existing unprivileged public ASGI listener; add a named, default-deny
+application namespace to that listener. Use Tailscale Serve :10000 (private
+only, optional) to an unprivileged loopback ASGI listener on 8770. Do not mount
+project HTML on the private management origin :8443, where project JavaScript
+would have same-origin access to administrative APIs. Existing direct tailnet
+application mappings and bookmarks are unchanged. No new external tunnel,
+domain, Caddy/Nginx, general proxy configuration or Docker-admin daemon.
+
+Both transports share a controller-owned route table keyed by project UUID
+and route name, and the restricted ingress socket. The public transport
+requires workstation opt-in AND per-route opt-in. A registered target must
+be a service and TCP port declared in managed Compose, with current
+container-generation labels and its private default project network verified
+at admission. Route leases join the existing runtime drain; heartbeat
+checks the registered revision and active runtime and cancels streams on
+revocation or switch. Compose maintenance cannot race admitted application
+requests. The proxy sends only HTTP to the validated address, does not follow
+redirects or use ambient HTTP proxies; no payload crosses controller IPC.
+
+Use async request and response streaming, finite deadlines and configurable
+request byte limits. Preserve the full namespaced path, query, HTTP methods,
+Range and application-owned auth/metadata. No generic URL rewriting: apps
+must configure their base path and OAuth issuer/resource appropriately.
+Cookie names are namespaced by route and paths restricted; strip
+host-forwarding claims, hop-by-hop headers and cross-origin cookie input.
+The shared public origin is for trusted project applications, not a
+multi-tenant browser isolation boundary. Do not publish unauthenticated
+sensitive apps. TLS is terminated by Tailscale. Private and public
+Tailscale transports have different bandwidth/latency behavior; measure
+them independently.
+
+The private listener and its optional Serve map are installed with the
+existing reconciler, not exposed by default. Private settings never imply
+public Funnel. Public :443 never targets the dashboard. Exact topology
+recognition includes only known :10000 private application listener; older
+legacy public :10000 migration must finish first. No root reset.
+
+The new registry tables are additive, created transactionally using existing
+schema v14 without altering old data or columns; v0.7.18 can still read the
+registry. Before a deliberate downgrade after enabling new network features,
+disable both project HTTPS ingress transports through Web and confirm the
+original topology is restored. A future release can supply another ingress
+transport without changing project route ownership. Independent service
+lifecycle (#133), custom domains, published-service hosting and updater policy
+(#128) are explicitly out of scope.
+
+## Verification
+
+Unit and integration tests for route validation, authorization and revocation,
+bounded streaming, header filtering, Range and scoped OAuth metadata, exact
+Tailscale topology and existing regressions. Real Ubuntu/Docker/Tailscale
+and external Fita ChatGPT MCP tests remain release acceptance requirements;
+configuration and loopback success are not evidence of internet reachability.

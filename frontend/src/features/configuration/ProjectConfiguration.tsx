@@ -26,6 +26,8 @@ export function ConfigurationHome({id,runtime,navigation}:{
           title="Compose YAML" detail="Revision-checked full-file editor"/>
         <ItemLink href={configUrl(id,"definitions")} navigation={navigation} icon="⚙"
           title="Applications & tasks" detail="Review and replace complete definitions"/>
+        <ItemLink href={configUrl(id,"https-routes")} navigation={navigation} icon="↗"
+          title="HTTPS application routes" detail="Private and explicitly public project endpoints"/>
         <ItemLink href={configUrl(id,"webhooks")} navigation={navigation} icon="↗"
           title="Webhook routes" detail="Project-scoped forwarding routes"/>
         <ItemLink href={configUrl(id,"name")} navigation={navigation} icon="✎"

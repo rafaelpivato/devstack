@@ -160,7 +160,7 @@ def capture_diagnostics() -> None:
             "journalctl", "--no-pager", "--output=json", "--since=-30min",
             "--lines=240", "--unit=devstack-mcp.service",
             "--unit=devstack-mcp-apply.service",
-            "--unit=devstack-public.service",
+            "--unit=devstack-public.service", "--unit=devstack-private-apps.service",
             "--unit=devstack-tailscale-rename.service",
             "--unit=devstack-network-reconcile.service", timeout=8,
         )
@@ -183,7 +183,8 @@ def capture_diagnostics() -> None:
         level = "error" if str(entry.get("PRIORITY")) in ("0", "1", "2", "3") else "info"
         unit = str(entry.get("_SYSTEMD_UNIT") or entry.get("UNIT") or "")
         if unit not in {"devstack-mcp.service", "devstack-mcp-apply.service", "devstack-public.service",
-                        "devstack-tailscale-rename.service", "devstack-network-reconcile.service"}:
+                        "devstack-tailscale-rename.service", "devstack-network-reconcile.service",
+                        "devstack-private-apps.service"}:
             continue
         message = entry.get("MESSAGE", "")
         if not isinstance(message, str):
@@ -195,6 +196,7 @@ def capture_diagnostics() -> None:
                 level = "error"
         elif level == "error":
             code = ("gateway_process_error" if unit == "devstack-mcp.service"
+                    else "private_apps_gateway_error" if unit == "devstack-private-apps.service"
                     else "public_gateway_error" if unit == "devstack-public.service"
                     else "funnel_broker_error")
         else:
@@ -419,6 +421,10 @@ def apply_action(action: str) -> str:
         "enable": ("mcp", True), "disable": ("mcp", False),
         "enable_webhooks": ("webhooks", True),
         "disable_webhooks": ("webhooks", False),
+        "enable_private_apps": ("private_apps", True),
+        "disable_private_apps": ("private_apps", False),
+        "enable_public_apps": ("public_apps", True),
+        "disable_public_apps": ("public_apps", False),
     }
     if action not in actions:
         raise MCPManagementError("invalid_action")
@@ -442,14 +448,14 @@ def apply_pending() -> None:
             raise MCPManagementError("request_invalid")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(REQUEST_FILE, flags), "rb") as source:
-            data = source.read(17)  # Reject extra bytes after the longest 16-byte verb
+            data = source.read(21)  # Reject extra bytes after the longest 20-byte verb
         REQUEST_FILE.unlink()
-        if data not in (b"enable", b"disable", b"disable_webhooks", b"enable_webhooks"):
+        if data not in (b"enable", b"disable", b"disable_webhooks", b"enable_webhooks", b"enable_private_apps", b"disable_private_apps", b"enable_public_apps", b"disable_public_apps"):
             raise MCPManagementError("request_invalid")
         action = data.decode("ascii")
         log_event("funnel_" + action + "_requested")
         url = apply_action(action)
-        result_record({"enable": "enabled", "disable": "disabled", "disable_webhooks": "webhooks_disabled", "enable_webhooks": "webhooks_enabled"}[action],
+        result_record({"enable": "enabled", "disable": "disabled", "disable_webhooks": "webhooks_disabled", "enable_webhooks": "webhooks_enabled", "enable_private_apps": "private_apps_enabled", "disable_private_apps": "private_apps_disabled", "enable_public_apps": "public_apps_enabled", "disable_public_apps": "public_apps_disabled"}[action],
                       url=url if action == "enable" else None)
         log_event("funnel_" + action + "_succeeded")
     except MCPManagementError as exc:
@@ -477,7 +483,7 @@ def check_request_directory(directory: Path = REQUEST_DIR) -> Path:
 
 def request_action(action: str) -> None:
     """Existing web CSRF is the request authority; no user commands or URLs."""
-    if action not in ("enable", "disable", "disable_webhooks", "enable_webhooks"):
+    if action not in ("enable", "disable", "disable_webhooks", "enable_webhooks", "enable_private_apps", "disable_private_apps", "enable_public_apps", "disable_public_apps"):
         raise MCPManagementError("invalid_action")
     directory = REQUEST_DIR
     check_request_directory(directory)
@@ -548,6 +554,10 @@ def status() -> dict:
         "migration_required": False,
         "legacy_webhooks_active": False,
         "webhooks_enabled": state["webhooks"],
+        "private_apps_enabled": state.get("private_apps", False),
+        "public_apps_enabled": state.get("public_apps", False),
+        "private_apps_url": state.get("private_apps_url"),
+        "public_apps_url": state.get("public_apps_url"),
         "request_pending": REQUEST_FILE.exists(),
         "request_state": request_state(),
         "last_result": code,

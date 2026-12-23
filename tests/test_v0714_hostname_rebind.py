@@ -165,7 +165,8 @@ class UpdaterRecoveryTests(unittest.TestCase):
              patch.object(networking, "_ready_public") as public, \
              patch.object(networking, "_finish_bootstrap"), \
              patch.object(networking, "run_command") as cmd, \
-             patch.object(networking, "log_event"):
+             patch.object(networking, "log_event"), \
+             patch.object(networking, "json_command", return_value=networking.expected(NEW, new_private=True, public=True)):
             self.assertEqual(networking.reconcile(), "network_reconciled")
         repair.assert_called_once_with(NEW)
         public.assert_called_once_with(NEW, PREFS_PUBLIC)

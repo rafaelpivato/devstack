@@ -275,7 +275,7 @@ def create_app(config: dict | None = None, *, transport=None) -> Flask:
 
     @app.post("/api/v2/devstack/mcp/<action>")
     def mcp_action_api(action):
-        if action not in {"enable", "disable", "disable_webhooks", "enable_webhooks"}:
+        if action not in {"enable", "disable", "disable_webhooks", "enable_webhooks", "enable_private_apps", "disable_private_apps", "enable_public_apps", "disable_public_apps"}:
             abort(404)
         if request.is_json and request.get_json(silent=True) != {}:
             abort(400)
@@ -283,7 +283,7 @@ def create_app(config: dict | None = None, *, transport=None) -> Flask:
             abort(415)
         try:
             request_mcp_action(action)
-            record_web("web-mcp-" + action + "-requested")
+            record_web("web-mcp-" + action.replace("_", "-") + "-requested")
         except MCPManagementError as exc:
             record_web("web-mcp-request-failed", level="warning")
             return jsonify({"ok": False, "message": "MCP request not queued: " + exc.code}), 409
@@ -424,7 +424,7 @@ def create_app(config: dict | None = None, *, transport=None) -> Flask:
               (len(segments) == 4 and segments[2] == "runtime" and
                segments[3] in {"activate", "switch"}) or
               (len(segments) == 4 and segments[2] == "configuration" and
-               segments[3] in {"compose", "definitions", "webhooks", "name"}) or
+               segments[3] in {"compose", "definitions", "webhooks", "https-routes", "name"}) or
               (len(segments) == 4 and segments[2] == "services" and
                re.fullmatch(r"[a-f0-9]{64}", segments[3]) is not None) or
               (len(segments) == 4 and segments[2] == "jobs" and
@@ -577,6 +577,35 @@ def create_app(config: dict | None = None, *, transport=None) -> Flask:
         try:
             result = call("settings_replace_checked", project_id=identifier, **payload)
             return jsonify(result)
+        except (ControllerUnavailable, ControllerRejected) as exc:
+            return json_error(exc)
+
+    @app.get("/api/v2/projects/<identifier>/https-routes")
+    def application_routes_api(identifier):
+        try:
+            return jsonify(call("application_routes", project_id=identifier))
+        except (ControllerUnavailable, ControllerRejected) as exc:
+            return json_error(exc)
+
+    @app.put("/api/v2/projects/<identifier>/https-routes/<route>")
+    def upsert_application_route_api(identifier, route):
+        if not request.is_json:
+            abort(415)
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) != {
+            "service", "port", "public", "body_limit", "timeout"
+        }:
+            abort(400)
+        try:
+            return jsonify(call("application_route_upsert", project_id=identifier,
+                                route=route, **payload))
+        except (ControllerUnavailable, ControllerRejected) as exc:
+            return json_error(exc)
+
+    @app.delete("/api/v2/projects/<identifier>/https-routes/<route>")
+    def delete_application_route_api(identifier, route):
+        try:
+            return jsonify(call("application_route_remove", project_id=identifier, route=route))
         except (ControllerUnavailable, ControllerRejected) as exc:
             return json_error(exc)
 

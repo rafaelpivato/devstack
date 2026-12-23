@@ -533,8 +533,34 @@ class DockerBackend:
             for service, container_port, host_port in sorted(published)
         ]
 
+    def validate_application_port(self, identifier: str, service: str, port: int):
+        """Only explicitly declared TCP ports in the managed Compose service."""
+        argv, _ = self._base(identifier)
+        config = json.loads(_execute(argv + ["config", "--format", "json"], 40))
+        definition = config.get("services", {}).get(service)
+        if not isinstance(definition, dict):
+            raise DockerControlError("Application service is not declared")
+        exposed = definition.get("expose") or []
+        published = definition.get("ports") or []
+        def contains(value):
+            value = str(value)
+            number, _, protocol = value.partition("/")
+            if protocol not in ("", "tcp"):
+                return False
+            span = number.split("-")
+            return (len(span) in (1, 2) and all(x.isdecimal() for x in span)
+                    and int(span[0]) <= port <= int(span[-1]))
+        if not any(contains(value) for value in exposed) and not any(
+                isinstance(value, dict) and value.get("protocol", "tcp") == "tcp"
+                and contains(value.get("target")) for value in published):
+            raise DockerControlError("Application TCP port must be declared in Compose expose or ports")
+
+    def application_target(self, identifier: str, generation: str, service: str, port: int):
+        self.validate_application_port(identifier, service, port)
+        return self.webhook_target(identifier, generation, service, required_port=port)
+
     def webhook_target(self, identifier: str, generation: str,
-                       service: str) -> str:
+                       service: str, *, required_port=None) -> str:
         """Return verified private IPv4 of exactly one active Compose service.
 
         Never accept client-supplied addresses: the target must be obtained
@@ -562,6 +588,9 @@ class DockerBackend:
                 or labels.get("devstack.generation") != generation
                 or not record.get("State", {}).get("Running")):
             raise DockerControlError("Webhook service ownership could not be verified")
+        if required_port is not None and f"{required_port}/tcp" not in (
+                record.get("Config", {}).get("ExposedPorts") or {}):
+            raise DockerControlError("Running application does not expose the declared TCP port")
         networks = record.get("NetworkSettings", {}).get("Networks", {})
         matches = []
         for net_name, details in networks.items():

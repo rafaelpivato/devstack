@@ -66,7 +66,8 @@ class NetworkStates(unittest.TestCase):
         ]
         from contextlib import nullcontext
         lock.return_value = nullcontext()
-        self.assertEqual(networking.reconcile(), "network_reconciled")
+        with patch.object(networking, "json_command", return_value=networking.expected(HOST, new_private=True, public=True)):
+            self.assertEqual(networking.reconcile(), "network_reconciled")
         write.assert_called_once_with({"mcp": True, "webhooks": True})
         command_args = [call.args for call in command.call_args_list]
         self.assertEqual(command_args[0][:4],

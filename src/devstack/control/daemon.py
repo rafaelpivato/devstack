@@ -41,6 +41,7 @@ from devstack.ipc.protocol import (
     MAX_MESSAGE, ProtocolError, protocol_info, validate_request,
 )
 from .ingress import WebhookIngress
+from .application_routes import ApplicationRoutes
 from .ingress_ipc import IngressControlServer
 
 _MAX_MESSAGE = MAX_MESSAGE
@@ -77,6 +78,7 @@ class Controller:
         self.source_review = SourceReviewService(self.registry, workspaces, self.provisioner, self.configuration)
         self.ingress = WebhookIngress(self.coordinator, self.registry, self.backend)
         self.coordinator.ingress = self.ingress
+        self.application_routes = ApplicationRoutes(self.ingress, self.diagnostics)
 
     def handle(self, request: dict) -> dict:
         operation = validate_request(request)
@@ -266,6 +268,15 @@ class Controller:
                 request["project_id"], request["applications"], request["tasks"],
                 expected_revision=request["revision"],
             )
+        if operation == "application_routes":
+            return self.application_routes.list(request["project_id"])
+        if operation == "application_route_upsert":
+            return self.application_routes.configure(
+                request["project_id"], request["route"], request["service"],
+                request["port"], request["public"], request["body_limit"], request["timeout"])
+        if operation == "application_route_remove":
+            self.application_routes.remove(request["project_id"], request["route"])
+            return {"removed": True}
         if operation == "webhooks":
             return {"webhooks": self.ingress.list(request["project_id"])}
         if operation == "webhook_upsert":
@@ -550,7 +561,7 @@ def main():
                                            name="devstack-git-poll", daemon=True)
             sync_thread.start()
             ingress_socket = args.ingress_socket or args.socket.with_name("ingress.sock")
-            with IngressControlServer(ingress_socket, controller.ingress) as ingress_ipc:
+            with IngressControlServer(ingress_socket, controller.ingress, application_routes=controller.application_routes) as ingress_ipc:
                 ingress_thread = threading.Thread(
                     target=ingress_ipc.serve_forever,
                     name="devstack-public-authorization", daemon=True,

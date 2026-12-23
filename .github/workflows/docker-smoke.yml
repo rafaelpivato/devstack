@@ -196,6 +196,10 @@ jobs:
       - name: Clean up containers and volumes
         if: always()
         run: docker compose -f examples/smoke/.devstack/compose.yaml -p devstack-smoke down --volumes --remove-orphans
+      - name: Verify authenticated HTTPS application routing across real Docker projects
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/devstack-fresh-v05/bin/python" scripts/verify_application_ingress.py
       - name: Verify v0.5.2 real Docker A-to-B-to-A switching
         run: |
           set -euo pipefail
