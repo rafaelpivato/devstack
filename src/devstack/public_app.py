@@ -27,6 +27,7 @@ from starlette.responses import Response
 from starlette.routing import Route, Mount
 
 from devstack.control.ingress import _HEADERS, _MAX_BODY
+from devstack.ingress_errors import IngressRejected
 from devstack.mcp_gateway import make_server, transport_security, public_host
 from devstack.oauth_http import auth_routes, ProtectedMCP
 from devstack.oauth_store import OAuthStore
@@ -35,12 +36,6 @@ INGRESS_SOCKET = "/run/devstack-control/ingress.sock"
 _ALLOWED_ROUTE = re.compile(r"[a-z][a-z0-9_-]{0,62}\Z")
 _MAX_FRAME = 2048
 _SLOTS = threading.BoundedSemaphore(4)
-
-
-class IngressRejected(Exception):
-    def __init__(self, code: str):
-        self.code = code
-        super().__init__(code)
 
 
 def ingress_call(op: str, **fields) -> dict:
