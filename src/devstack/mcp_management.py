@@ -203,6 +203,12 @@ def capture_diagnostics() -> None:
         message = entry.get("MESSAGE", "")
         if not isinstance(message, str):
             continue
+        # Uvicorn's stderr can arrive in journald with INFO priority. Only
+        # recognize its fixed exception header for these two known units;
+        # never expose the traceback, URL, exception text or arbitrary logs.
+        if (unit in {"devstack-public.service", "devstack-private-apps.service"}
+                and message.partition("\n")[0].rstrip("\r") == "ERROR:    Exception in ASGI application"):
+            level = "error"
         match = re.fullmatch(r"DEVSTACK_MCP ([a-z_]{3,55})", message)
         if match:
             code = match.group(1)

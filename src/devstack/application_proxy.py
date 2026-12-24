@@ -20,6 +20,7 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route, Match
 
 from devstack.application_paths import application_slug
+from devstack.ingress_errors import IngressRejected
 
 _ROUTE = re.compile(rb"^/([a-z][a-z0-9-]{0,62})/([a-z][a-z0-9_-]{0,62})(?=/|$)")
 _DISCOVERY = re.compile(
@@ -151,7 +152,6 @@ class ProjectProxy:
             await self._relay(request, scope, receive, send, identity)
 
     async def _relay(self, request, scope, receive, send, identity):
-        from devstack.public_app import IngressRejected
         project, route, upstream_path = identity
         external_prefix = f"/{project}/{route}"
         lease = None

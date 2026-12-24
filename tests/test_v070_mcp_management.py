@@ -285,6 +285,38 @@ class DiagnosticSnapshotTests(unittest.TestCase):
             self.assertIn("EnvironmentFile=/etc/devstack-mcp.env",
                           manage.UNIT_FILES["devstack-mcp.service"])
 
+    def test_asgi_errors_with_info_journal_priority_are_safe_gateway_errors(self):
+        now = manage.time.time_ns() // 1_000_000
+        def entry(unit, message):
+            return json.dumps({"__REALTIME_TIMESTAMP": str(now * 1000),
+                               "_SYSTEMD_UNIT": unit, "PRIORITY": "6",
+                               "MESSAGE": message})
+        journal = "\n".join([
+            entry("devstack-public.service",
+                  "ERROR:    Exception in ASGI application"),
+            entry("devstack-public.service", "Traceback: private data=ABC123"),
+            entry("devstack-private-apps.service",
+                  "ERROR:    Exception in ASGI application\nTraceback: ABC123"),
+            entry("devstack-public.service", "ERROR:    arbitrary user data=ABC123"),
+            entry("ssh.service", "ERROR:    Exception in ASGI application"),
+        ])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "mcp-log.json"
+            with patch.object(manage, "SNAPSHOT_FILE", path), patch.object(
+                    manage, "run_command", return_value=journal), patch(
+                    "devstack.diagnostics_bridge.capture_auxiliary", return_value={}), patch(
+                    "devstack.funnel_preflight.capture_preflight", return_value={}):
+                manage.capture_diagnostics()
+            parsed = json.loads(path.read_text())
+            self.assertEqual(len(parsed["events"]), 2)
+            self.assertNotIn("ABC123", str(parsed))
+            self.assertNotIn("Traceback", str(parsed))
+            events = mcp_diagnostics.snapshot(5, path)["events"]
+            self.assertEqual([(e["code"], e["level"]) for e in events], [
+                ("mcp-public-gateway-error", "error"),
+                ("mcp-private-apps-gateway-error", "error"),
+            ])
+
     def test_snapshot_absence_or_staleness_is_reported(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder) / "missing.json"
