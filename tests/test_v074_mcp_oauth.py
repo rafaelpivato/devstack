@@ -94,6 +94,16 @@ class OAuthFlow(unittest.TestCase):
         self.assertEqual(server.json()["issuer"], ISSUER)
         self.assertEqual(server.json()["code_challenge_methods_supported"], ["S256"])
         unauthorized = self.public.post("/mcp")
+        for tool, args in (
+            ("devstack_https_ingress_request", {"transport": "public", "enabled": True}),
+            ("devstack_https_route_remove", {"project_id": "01234567-89ab-4def-8123-456789abcdef",
+                                            "route": "api"}),
+        ):
+            denied = self.public.post("/mcp", json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": args},
+            })
+            self.assertEqual(denied.status_code, 401)
         self.assertEqual(unauthorized.status_code, 401)
         self.assertIn("resource_metadata=", unauthorized.headers["www-authenticate"])
         code = self._approve()

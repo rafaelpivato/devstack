@@ -116,6 +116,8 @@ Workstation tools:
 `devstack_project_settings`, `devstack_project_settings_save`,
 `devstack_source_review`, `devstack_source_apply`, `devstack_webhooks`,
 `devstack_webhook_upsert`, `devstack_webhook_remove`,
+`devstack_https_routes`, `devstack_https_route_upsert`, `devstack_https_route_remove`,
+`devstack_https_ingress_status`, `devstack_https_ingress_request`,
 `devstack_compose_action`, `devstack_adhoc`,
 `devstack_private_ports`.
 
@@ -127,6 +129,28 @@ repository registration and bulk update return durable operation IDs; query
 their respective status tools. Compose and ad-hoc actions return project job IDs
 queried by `devstack_job`. Controller validation decides when operations may
 run; for example, repository registration requires an inactive runtime.
+
+### Application HTTPS management (v0.7.20)
+
+Use `devstack_projects` to identify a project, `devstack_https_routes` to
+inspect its registered mappings and external path, and
+`devstack_https_route_upsert` or `devstack_https_route_remove` to change
+one route using the same controller validation and revocation as Web.
+The upsert requires an explicit public/private choice; use `public=false`
+unless the owner intends to make it eligible for internet access. An active
+project and globally enabled transport are still required. The repository
+`.devstack/project.toml` source-review workflow is unchanged.
+
+`devstack_https_ingress_status` shows global private Serve (:10000) and
+public Funnel (:443) intent, configured origins, and pending/last receipt.
+`devstack_https_ingress_request(transport, enabled)` accepts only private
+or public and a boolean. It queues the same bounded operation used by
+Web. Check the matching request ID after reconciliation; if the public
+listener restarts, reconnect and query status. A URL is not proof of
+external reachability. Unknown status is not evidence that exposure is off.
+The controller-owned marker is checked by the existing root broker; the
+MCP process has no direct Tailscale mutation, root marker or update access.
+No dashboard, MCP, or webhook preferences can be changed through this tool.
 
 Container command execution is limited to existing controller-validated
 disposable Compose/image commands; no arbitrary host shell, host filesystem,

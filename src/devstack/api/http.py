@@ -20,10 +20,11 @@ from flask import (
 )
 from werkzeug.exceptions import HTTPException
 
-from devstack.ipc.client import ControllerRejected, ControllerUnavailable, send
+from devstack.ipc.client import ControllerRejected, ControllerUnavailable, send_payload
 from devstack.diagnostics import DiagnosticStore, MAX_EVENTS, storage_failure_code
 from devstack.mcp_diagnostics import snapshot as mcp_diagnostics_snapshot, DEFAULT_SNAPSHOT as MCP_DIAGNOSTICS_PATH
-from devstack.mcp_management import MCPManagementError, request_action as request_mcp_action, status as mcp_status
+from devstack.mcp_management import (APPLICATION_ACTIONS, MCPManagementError,
+    request_action as request_mcp_action, status as mcp_status)
 from devstack.tailscale_naming import request_rename as request_tailscale_rename, status as tailscale_naming_status
 from devstack.oauth_store import OAuthError, OAuthStore, STORE as MCP_OAUTH_STORE
 from devstack.update_control import (
@@ -65,8 +66,8 @@ def create_app(config: dict | None = None, *, transport=None) -> Flask:
         timeout = (240 if op in ("branch_preview", "branch_apply")
                    else 210 if op == "job_cancel"
                    else 60 if op == "github_ssh_test" else 30)
-        return send(Path(app.config["CONTROLLER_SOCKET"]), op,
-                    timeout=timeout, **fields)
+        return send_payload(Path(app.config["CONTROLLER_SOCKET"]), {"op": op, **fields},
+                            timeout=timeout)
 
     def web_stores():
         # RuntimeDirectory was previously exercised with the real web UID in
@@ -281,13 +282,24 @@ def create_app(config: dict | None = None, *, transport=None) -> Flask:
             abort(400)
         if request.content_length and not request.is_json:
             abort(415)
+        receipt = {}
         try:
-            request_mcp_action(action)
+            if action in APPLICATION_ACTIONS:
+                receipt = call("application_ingress_request", action=action)
+                if receipt.get("error"):
+                    raise MCPManagementError(receipt["error"])
+                if receipt.get("request_pending") is not True:
+                    raise MCPManagementError("request_failed")
+            else:
+                request_mcp_action(action)
             record_web("web-mcp-" + action.replace("_", "-") + "-requested")
         except MCPManagementError as exc:
             record_web("web-mcp-request-failed", level="warning")
             return jsonify({"ok": False, "message": "MCP request not queued: " + exc.code}), 409
-        return jsonify({"message": "MCP " + action + " queued", "request_pending": True}), 202
+        except (ControllerUnavailable, ControllerRejected) as exc:
+            return json_error(exc)
+        return jsonify({"message": "MCP " + action + " queued", "request_pending": True,
+                        **({"request_id": receipt["request_id"]} if "request_id" in receipt else {})}), 202
 
 
     @app.get("/api/v2/devstack/network/tailscale")

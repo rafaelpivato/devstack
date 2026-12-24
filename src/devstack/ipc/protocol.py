@@ -7,7 +7,7 @@ from __future__ import annotations
 
 MAX_MESSAGE = 64 * 1024
 PROTOCOL_MAJOR = 1
-PROTOCOL_MINOR = 4
+PROTOCOL_MINOR = 5
 
 # Request shapes are intentionally exact, not permissive. Optional values
 # still occupy their named fields (typically as JSON null).
@@ -46,6 +46,8 @@ _OPERATION_FIELDS = {
     "settings_replace": ("project_id", "applications", "tasks"),
     "settings_review": ("project_id",),
     "settings_replace_checked": ("project_id", "applications", "tasks", "revision"),
+    "application_ingress_status": (),
+    "application_ingress_request": ("action",),
     "application_routes": ("project_id",),
     "application_route_upsert": ("project_id", "route", "service", "port", "public", "body_limit", "timeout"),
     "application_route_remove": ("project_id", "route"),

@@ -231,6 +231,43 @@ with patch.object(mcp, "REQUEST_DIR", runtime):
     (runtime / "mcp-action").unlink()
 PY
 echo "MCP request writable from real Web user in verified RuntimeDirectory: PASS"
+# New app HTTPS verbs must go through the controller, not the Web-owned
+# runtime directory. Exercise the production IPC shape and real UID checks
+# without actually changing the disposable runner's Tailscale network.
+runuser -u "$web" -- "$root/venv/bin/python" - "$socket" <<'PYCODE'
+from devstack.ipc.client import send
+from pathlib import Path
+import sys
+r = send(Path(sys.argv[1]), "application_ingress_request", action="enable_private_apps")
+assert r["request_pending"] is True and len(r["request_id"]) == 32
+PYCODE
+https_marker="$(dirname "$socket")/https-ingress-action"
+test "$(stat -c '%a' "$https_marker")" = "600"
+test "$(stat -c '%U' "$https_marker")" = "$controller"
+if runuser -u "$web" -- test -w "$https_marker" ||
+   runuser -u "$web" -- test -w "$(dirname "$socket")"; then
+  echo "Security violation: Web can write controller HTTPS request marker" >&2
+  exit 1
+fi
+"$root/venv/bin/python" - "$https_marker" "$controller" <<'PYCODE'
+import json, pwd, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+from devstack import mcp_management as m
+marker = Path(sys.argv[1])
+request = json.loads(marker.read_text())
+with tempfile.TemporaryDirectory() as tmp:
+    result = Path(tmp) / "result.json"
+    with patch.object(m, "APPLICATION_RESULT_FILE", result), \
+         patch.object(m, "RESULT_FILE", Path(tmp) / "web-result.json"), \
+         patch.object(m, "apply_action") as apply:
+        m.apply_application_pending(marker.parent, pwd.getpwnam(sys.argv[2]).pw_uid)
+        apply.assert_called_once_with("enable_private_apps")
+        assert json.loads(result.read_text())["request_id"] == request["request_id"]
+        assert not marker.exists()
+PYCODE
+echo "HTTPS ingress IPC handoff and root ownership validation: PASS"
+
 
 # Verify permissions using the actual web user, not a mock or text inspection.
 if runuser -u "$web" -- test -r "$state/control.sqlite3"; then
