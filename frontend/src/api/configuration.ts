@@ -117,7 +117,7 @@ export interface HTTPSRoute {
   route:string; service:string; port:number; public:boolean; body_limit:number; timeout:number;
 }
 export const readHTTPSRoutes=(id:string,signal?:AbortSignal)=>
-  apiRequest<{active:boolean;routes:HTTPSRoute[]}>(project(id)+"/https-routes",{signal});
+  apiRequest<{active:boolean;project_slug:string;routes:HTTPSRoute[]}>(project(id)+"/https-routes",{signal});
 export const putHTTPSRoute=(id:string,row:HTTPSRoute)=>{
   const {route,...body}=row;
   return apiRequest<HTTPSRoute>(project(id)+"/https-routes/"+encodeURIComponent(route),{method:"PUT",body});

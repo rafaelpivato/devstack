@@ -1,6 +1,6 @@
 """Bounded streaming HTTP proxy for explicitly registered application routes.
 
-External path is preserved, including scoped OAuth discovery paths. There is
+External project/route prefix is stripped, including scoped OAuth discovery. There is
 no URL input, redirect following, Docker access, or general controller IPC.
 """
 from __future__ import annotations
@@ -17,12 +17,13 @@ from urllib.parse import unquote
 import httpx
 from starlette.requests import Request, ClientDisconnect
 from starlette.responses import Response, StreamingResponse
+from starlette.routing import Route, Match
 
-_ROUTE = re.compile(
-    rb"^/apps/([0-9a-f-]{36})/([a-z][a-z0-9_-]{0,62})(?:/|$)")
+from devstack.application_paths import application_slug
+
+_ROUTE = re.compile(rb"^/([a-z][a-z0-9-]{0,62})/([a-z][a-z0-9_-]{0,62})(?=/|$)")
 _DISCOVERY = re.compile(
-    rb"^/\.well-known/(?:oauth-protected-resource|oauth-authorization-server|openid-configuration)"
-    rb"(/apps/[0-9a-f-]{36}/[a-z][a-z0-9_-]{0,62})(?:/|$)")
+    rb"^/\.well-known/(?:oauth-protected-resource|oauth-authorization-server|openid-configuration)(?=/)")
 _HOP = {b"connection", b"keep-alive", b"transfer-encoding", b"te", b"trailer",
         b"upgrade", b"proxy-authenticate", b"proxy-authorization", b"proxy-connection"}
 _METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
@@ -36,21 +37,32 @@ class BodyTooLarge(Exception):
 
 
 def route_identity(raw: bytes):
+    """Return (project slug, route, upstream raw path), or None."""
     if len(raw) > 8192 or not raw.startswith(b"/") or b"?" in raw or b"#" in raw:
         return None
-    # Prevent alternate routing interpretations by upstream servers. Query
-    # bytes are handled separately; ordinary URL-encoded path text survives.
-    decoded = unquote(raw.decode("ascii", errors="strict"))
+    try:
+        decoded = unquote(raw.decode("ascii", errors="strict"))
+    except UnicodeError:
+        return None
+    # Prevent alternate routing interpretations; preserve ordinary escaped text.
     if ("\\" in decoded or any(ord(c) < 32 or ord(c) == 127 for c in decoded)
             or any(part in (".", "..") for part in decoded.split("/"))
             or re.search(rb"%(?:2f|5c|25|00)", raw, re.I)
             or b"//" in raw):
         return None
     discovery = _DISCOVERY.match(raw)
-    match = _ROUTE.match(discovery.group(1) if discovery else raw)
+    offset = discovery.end() if discovery else 0
+    match = _ROUTE.match(raw[offset:])
     if not match:
         return None
-    return tuple(value.decode("ascii") for value in match.groups())
+    project, route = (value.decode("ascii") for value in match.groups())
+    try:
+        application_slug(project)
+    except ValueError:
+        return None
+    suffix = raw[offset + match.end():]
+    upstream = raw[:offset] + suffix if discovery else suffix or b"/"
+    return project, route, upstream
 
 
 def _filtered(headers):
@@ -64,7 +76,7 @@ def _cookie_prefix(project, route):
     return "dsapp_" + sha256((project + "/" + route).encode()).hexdigest()[:16] + "_"
 
 
-def _request_headers(headers, origin, prefix):
+def _request_headers(headers, origin, prefix, external_prefix):
     clean = []
     cookies = SimpleCookie()
     for key, value in _filtered(headers):
@@ -82,7 +94,8 @@ def _request_headers(headers, origin, prefix):
     if own:
         clean.append((b"cookie", "; ".join(own).encode("latin-1")))
     clean.extend([(b"host", origin.encode()), (b"x-forwarded-host", origin.encode()),
-                  (b"x-forwarded-proto", b"https")])
+                  (b"x-forwarded-proto", b"https"),
+                  (b"x-forwarded-prefix", external_prefix.encode("ascii"))])
     return clean
 
 
@@ -135,11 +148,12 @@ class ProjectProxy:
         if _SLOTS.locked():
             return await Response(status_code=503)(scope, receive, send)
         async with _SLOTS:
-            await self._relay(request, scope, receive, send, identity, raw)
+            await self._relay(request, scope, receive, send, identity)
 
-    async def _relay(self, request, scope, receive, send, identity, raw):
+    async def _relay(self, request, scope, receive, send, identity):
         from devstack.public_app import IngressRejected
-        project, route = identity
+        project, route, upstream_path = identity
+        external_prefix = f"/{project}/{route}"
         lease = None
         heartbeat = None
         started = False
@@ -162,7 +176,7 @@ class ProjectProxy:
 
         try:
             target = await asyncio.to_thread(self.call, "application_admit",
-                                             project_id=project, route=route, public=self.public)
+                                             project_slug=project, route=route, public=self.public)
             lease = target["lease"]
             address = ip_address(target["host"])
             port, limit, timeout = target["port"], target["body_limit"], target["timeout"]
@@ -179,12 +193,12 @@ class ProjectProxy:
                 return await Response(status_code=413)(scope, receive, send)
             heartbeat = asyncio.create_task(renew())
             origin = self.hostname + ("" if self.public else ":10000")
-            prefix = _cookie_prefix(project, route)
+            prefix = _cookie_prefix(target["project_id"], route)
             query = scope.get("query_string", b"")
             if len(query) > 8192 or b"\r" in query or b"\n" in query:
                 return await Response(status_code=400)(scope, receive, send)
             url = httpx.URL(scheme="http", host=str(address), port=port,
-                            raw_path=raw + (b"?" + query if query else b""))
+                            raw_path=upstream_path + (b"?" + query if query else b""))
 
             async def body():
                 total = 0
@@ -195,7 +209,7 @@ class ProjectProxy:
                     if chunk:
                         yield chunk
 
-            headers = _request_headers(scope["headers"], origin, prefix)
+            headers = _request_headers(scope["headers"], origin, prefix, external_prefix)
             async with asyncio.timeout(timeout):
                 async with httpx.AsyncClient(trust_env=False, follow_redirects=False,
                         timeout=httpx.Timeout(connect=8, pool=8, read=timeout, write=timeout)) as client:
@@ -205,7 +219,7 @@ class ProjectProxy:
                                              content=content) as upstream:
                         response = StreamingResponse(upstream.aiter_raw(), status_code=upstream.status_code)
                         response.raw_headers = _response_headers(
-                            upstream.headers.raw, prefix, f"/apps/{project}/{route}/")
+                            upstream.headers.raw, prefix, external_prefix)
                         await response(scope, receive, tracked_send)
             outcome = "completed"
         except asyncio.CancelledError:
@@ -234,15 +248,18 @@ class ProjectProxy:
                     await asyncio.to_thread(self.call, "application_finish", lease=lease, outcome=outcome)
 
 
+class ApplicationRoute(Route):
+    def matches(self, scope):
+        # Only claim validated application paths; DevStack's own MCP/OAuth,
+        # webhook and health paths continue through the existing router.
+        if scope["type"] != "http" or route_identity(scope.get("raw_path", b"")) is None:
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 def routes(hostname, public, call):
-    from starlette.routing import Route
     proxy = ProjectProxy(hostname, public, call)
-    return [
-        Route("/apps/{rest:path}", proxy),
-        Route("/.well-known/oauth-protected-resource/apps/{rest:path}", proxy),
-        Route("/.well-known/oauth-authorization-server/apps/{rest:path}", proxy),
-        Route("/.well-known/openid-configuration/apps/{rest:path}", proxy),
-    ]
+    return [ApplicationRoute("/{rest:path}", proxy)]
 
 
 def main():

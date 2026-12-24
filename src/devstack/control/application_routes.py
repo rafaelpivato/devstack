@@ -4,6 +4,7 @@ import time
 from uuid import uuid4
 
 from devstack.domain.models import project_id
+from devstack.application_paths import application_slug
 from .ingress import _ROUTE, _SERVICE, WebhookInvalid, WebhookInactive, WebhookNotFound
 
 
@@ -23,14 +24,14 @@ class ApplicationRoutes:
             pass  # Diagnostics must never grant/deny admission.
 
     def list(self, identifier):
-        self.registry.get(project_id(identifier))
+        entry = self.registry.get(project_id(identifier))
         state = self.coordinator.status()
         active = state["phase"] == "active" and state["project_id"] == identifier
         with self.database.transaction() as con:
             rows = con.execute(
                 "SELECT route,service,port,public,body_limit,timeout FROM application_routes "
                 "WHERE project_id=? ORDER BY route", (identifier,)).fetchall()
-        return {"active": active, "routes": [
+        return {"active": active, "project_slug": entry.slug, "routes": [
             {**dict(row), "public": bool(row["public"])} for row in rows]}
 
     def configure(self, identifier, route, service, port, public, body_limit, timeout):
@@ -43,7 +44,11 @@ class ApplicationRoutes:
                 or type(timeout) is not int or not 5 <= timeout <= 3600):
             raise WebhookInvalid("Invalid application route settings")
         with self.coordinator.locked():
-            self.registry.get(identifier)
+            entry = self.registry.get(identifier)
+            try:
+                application_slug(entry.slug)
+            except ValueError as exc:
+                raise WebhookInvalid(str(exc)) from exc
             self.backend.validate_application_port(identifier, service, port)
             with self.database.transaction(write=True) as con:
                 count = con.execute(
@@ -74,9 +79,9 @@ class ApplicationRoutes:
                     raise WebhookNotFound("Unknown application route")
         self._event("revoked")
 
-    def admit(self, identifier, route, public):
+    def admit(self, project_slug, route, public):
         try:
-            return self._admit(identifier, route, public)
+            return self._admit(project_slug, route, public)
         except Exception as exc:
             reason = ("inactive" if isinstance(exc, WebhookInactive) else
                       "not-found" if isinstance(exc, WebhookNotFound) else
@@ -84,12 +89,15 @@ class ApplicationRoutes:
             self._event(reason, "warning")
             raise
 
-    def _admit(self, identifier, route, public):
-        project_id(identifier)
+    def _admit(self, project_slug, route, public):
+        try:
+            application_slug(project_slug)
+        except ValueError as exc:
+            raise WebhookNotFound("Unknown application project") from exc
         if not isinstance(route, str) or not _ROUTE.fullmatch(route) or type(public) is not bool:
             raise WebhookNotFound("Unknown application route")
         with self.coordinator.locked():
-            self.registry.get(identifier)
+            identifier = self.registry.get_by_slug(project_slug).id
             state = self.coordinator.status()
             if state["phase"] != "active" or state["project_id"] != identifier or not state["generation"]:
                 raise WebhookInactive("Inactive application project")
@@ -117,7 +125,7 @@ class ApplicationRoutes:
                 con.execute("INSERT INTO application_route_leases VALUES(?,?,?,?)",
                             (lease, route, row["revision"], int(public)))
         self._event("admitted")
-        return {"lease": lease, "host": host, "port": row["port"],
+        return {"lease": lease, "project_id": identifier, "host": host, "port": row["port"],
                 "body_limit": row["body_limit"], "timeout": row["timeout"]}
 
     def renew(self, lease):

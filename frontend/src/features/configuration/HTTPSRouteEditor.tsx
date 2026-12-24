@@ -31,7 +31,7 @@ export function HTTPSRouteEditor({id,navigation}:{id:string;navigation:Navigator
   };
   const status=network.kind==="ready"?network.data:null;
   return <ConfigShell title="HTTPS application routes" id={id} navigation={navigation}>
-    <Notice title="Registered project endpoints">Routes only resolve while this project is active. Declare the TCP port in Compose using expose or ports. Apps must support their full /apps/project/route base path. Only publish trusted apps with their own authentication.</Notice>
+    <Notice title="Registered project endpoints">Routes only resolve while this project is active. Declare the TCP port in Compose using expose or ports. The proxy removes the project/route prefix before forwarding. Configure the external base URL if the app generates links or OAuth metadata. Only publish trusted apps with their own authentication.</Notice>
     <div className="section-head">HTTPS ingress (workstation-wide)</div>
     {network.kind==="loading"&&<Skeleton/>}
     {network.kind==="error"&&<Notice title="Network status unavailable" role="alert">{network.error.message}</Notice>}
@@ -53,7 +53,7 @@ export function HTTPSRouteEditor({id,navigation}:{id:string;navigation:Navigator
     {state.kind==="ready"&&<>
       <p className="text-muted">{state.data.active?"Project active; upstream checked on each request.":"Project inactive; routes unavailable."}</p>
       <div className="item-group">{state.data.routes.map(row=>{
-        const path="/apps/"+id+"/"+row.route+"/";
+        const path="/"+state.data.project_slug+"/"+row.route+"/";
         return <div className="item-static" key={row.route}><div className="item-text">
           <strong>{row.route}</strong><small>{row.service}:{row.port} · {row.public?"Public opt-in":"Private only"}</small>
           {state.data.active&&status?.private_apps_url&&<a href={status.private_apps_url+path} target="_blank" rel="noreferrer">Private HTTPS URL</a>}

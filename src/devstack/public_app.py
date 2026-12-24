@@ -47,7 +47,7 @@ def ingress_call(op: str, **fields) -> dict:
     """Only admit/release. Cannot send arbitrary admin controller operations."""
     if op == "admit" and set(fields) == {"project_id", "route"}:
         payload = {"op": op, **fields}
-    elif op == "application_admit" and set(fields) == {"project_id", "route", "public"}:
+    elif op == "application_admit" and set(fields) == {"project_slug", "route", "public"}:
         payload = {"op": op, **fields}
     elif op == "application_renew" and set(fields) == {"lease"}:
         payload = {"op": op, **fields}

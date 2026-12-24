@@ -15,7 +15,9 @@ application mappings and bookmarks are unchanged. No new external tunnel,
 domain, Caddy/Nginx, general proxy configuration or Docker-admin daemon.
 
 Both transports share a controller-owned route table keyed by project UUID
-and route name, and the restricted ingress socket. The public transport
+and route name, and the restricted ingress socket. External URLs use the
+unique immutable project slug, resolved by the controller to its canonical UUID.
+DevStack-owned first path segments are reserved even if disabled. The public transport
 requires workstation opt-in AND per-route opt-in. A registered target must
 be a service and TCP port declared in managed Compose, with current
 container-generation labels and its private default project network verified
@@ -26,9 +28,14 @@ requests. The proxy sends only HTTP to the validated address, does not follow
 redirects or use ambient HTTP proxies; no payload crosses controller IPC.
 
 Use async request and response streaming, finite deadlines and configurable
-request byte limits. Preserve the full namespaced path, query, HTTP methods,
-Range and application-owned auth/metadata. No generic URL rewriting: apps
-must configure their base path and OAuth issuer/resource appropriately.
+request byte limits. Strip the external /project-slug/route prefix (bare
+route maps to /); preserve the remaining raw path, query, HTTP methods,
+Range and application-owned auth/metadata. Scoped OAuth discovery removes
+the namespace after the well-known metadata type. Supply a trusted
+X-Forwarded-Prefix alongside the pinned host and protocol. Apps need not
+mount their internal routes under the prefix, but must configure their public
+base URL and OAuth issuer/resource when generating external links. Do not
+rewrite response bodies or Location headers generically.
 Cookie names are namespaced by route and paths restricted; strip
 host-forwarding claims, hop-by-hop headers and cross-origin cookie input.
 The shared public origin is for trusted project applications, not a

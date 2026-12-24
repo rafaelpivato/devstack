@@ -28,9 +28,9 @@ class _Handler(socketserver.StreamRequestHandler):
                     and payload["op"] == "admit"):
                 result = self.server.ingress.begin_delivery(
                     payload["project_id"], payload["route"])
-            elif (set(payload) == {"op", "project_id", "route", "public"}
+            elif (set(payload) == {"op", "project_slug", "route", "public"}
                   and payload["op"] == "application_admit" and self.server.application_routes):
-                result = self.server.application_routes.admit(payload["project_id"], payload["route"], payload["public"])
+                result = self.server.application_routes.admit(payload["project_slug"], payload["route"], payload["public"])
             elif (set(payload) == {"op", "lease"} and payload["op"] == "application_renew"
                   and self.server.application_routes):
                 self.server.application_routes.renew(payload["lease"])

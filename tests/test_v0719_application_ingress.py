@@ -17,8 +17,9 @@ from devstack.storage.database import Database
 from devstack.public_app import IngressRejected
 
 HOST = "devstack.example.ts.net"
-PROJECT = str(uuid4())
-BASE = f"/apps/{PROJECT}/media"
+PROJECT = "01234567-89ab-4def-8123-456789abcdef"
+SLUG = "fita"
+BASE = f"/{SLUG}/media"
 
 
 class Backend:
@@ -46,28 +47,46 @@ class ControllerRoutes(unittest.TestCase):
         self.routes.configure(self.a, "media", "web", 8000, False, 1000, 20)
         self.routes.configure(self.b, "media", "web", 8000, True, 1000, 20)
         with self.assertRaises(WebhookNotFound):
-            self.routes.admit(self.a, "media", True)
+            self.routes.admit("alpha", "media", True)
         with self.assertRaises(WebhookInactive):
-            self.routes.admit(self.b, "media", True)
-        lease = self.routes.admit(self.a, "media", False)["lease"]
+            self.routes.admit("beta", "media", True)
+        lease = self.routes.admit("alpha", "media", False)["lease"]
         self.routes.renew(lease)
         self.routes.configure(self.a, "media", "web", 8000, True, 1000, 20)
         with self.assertRaises(WebhookNotFound):
             self.routes.renew(lease)
         self.routes.finish(lease, "cancelled")
-        public_lease = self.routes.admit(self.a, "media", True)["lease"]
+        public_lease = self.routes.admit("alpha", "media", True)["lease"]
         self.controller.coordinator._update("switching", self.a, None)
         with self.assertRaises(WebhookNotFound):
             self.routes.renew(public_lease)
         self.routes.finish(public_lease, "cancelled")
         self.controller.coordinator._update("active", self.b, "b"*32)
         with self.assertRaises(WebhookInactive):
-            self.routes.admit(self.a, "media", True)
-        lease = self.routes.admit(self.b, "media", True)["lease"]
+            self.routes.admit("alpha", "media", True)
+        lease = self.routes.admit("beta", "media", True)["lease"]
         self.routes.remove(self.b, "media")
         with self.assertRaises(WebhookNotFound):
             self.routes.renew(lease)
         self.routes.finish(lease, "cancelled")
+
+    def test_slug_resolution_and_reserved_namespace(self):
+        from devstack.storage.projects import ProjectNotFound
+        self.routes.configure(self.a, "media", "web", 8000, True, 1000, 20)
+        self.assertEqual(self.routes.list(self.a)["project_slug"], "alpha")
+        self.controller.registry.rename(self.a, "Different display name")
+        admitted = self.routes.admit("alpha", "media", True)
+        self.assertEqual(admitted["project_id"], self.a)
+        self.routes.finish(admitted["lease"], "completed")
+        with self.assertRaises(ProjectNotFound):
+            self.routes.admit("missing", "media", True)
+        with self.assertRaises((WebhookNotFound, ProjectNotFound)):
+            self.routes.admit(self.a, "media", True)
+        reserved = self.controller.provisioner.create_empty("oauth", "OAuth").id
+        with self.assertRaises(WebhookInvalid):
+            self.routes.configure(reserved, "media", "web", 8000, True, 1000, 20)
+        with self.assertRaises(WebhookNotFound):
+            self.routes.admit("oauth", "media", True)
 
     def test_validation_and_shared_lease_drain(self):
         for row in [("bad/name", "web", 8000, False, 1000, 20),
@@ -77,7 +96,7 @@ class ControllerRoutes(unittest.TestCase):
             with self.assertRaises(WebhookInvalid):
                 self.routes.configure(self.a, *row)
         self.routes.configure(self.a, "media", "web", 8000, True, 1000, 20)
-        lease = self.routes.admit(self.a, "media", True)["lease"]
+        lease = self.routes.admit("alpha", "media", True)["lease"]
         with self.controller.registry.database.transaction() as con:
             self.assertEqual(con.execute("SELECT COUNT(*) FROM webhook_leases").fetchone()[0], 1)
         self.routes.finish(lease, "completed")
@@ -96,7 +115,7 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
             if op == "application_admit":
                 if self.denied:
                     raise IngressRejected("WebhookNotFound")
-                return {"lease": str(uuid4()), "host": "10.20.30.40", "port": 8000,
+                return {"lease": str(uuid4()), "project_id": PROJECT, "host": "10.20.30.40", "port": 8000,
                         "body_limit": self.limit, "timeout": 20}
             return {}
         self.app = Starlette(routes=routes(HOST, True, call))
@@ -128,18 +147,20 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.put(BASE + "/video?start=1", content=b"media",
             headers={"Range":"bytes=0-5","Authorization":"Bearer sample",
                      "Cookie":"session=dashboard","X-Forwarded-Host":"evil.invalid",
+                     "X-Forwarded-Prefix":"/evil",
                      "Connection":"x-remove", "X-Remove":"secret"})
         self.assertEqual(response.status_code, 206)
         self.assertEqual(response.content, b"abcdef")
         self.assertEqual(response.headers["content-range"], "bytes 0-5/12")
         upstream = self.captured[0]
-        self.assertEqual(upstream.url.raw_path, (BASE+"/video?start=1").encode())
+        self.assertEqual(upstream.url.raw_path, b"/video?start=1")
         self.assertEqual(upstream.content, b"media")
         self.assertEqual(upstream.headers["authorization"], "Bearer sample")
         self.assertEqual(upstream.headers["host"], HOST)
+        self.assertEqual(upstream.headers["x-forwarded-prefix"], BASE)
         self.assertNotIn("cookie", upstream.headers)
         self.assertNotIn("x-remove", upstream.headers)
-        self.assertIn("Path="+BASE+"/", response.headers["set-cookie"])
+        self.assertIn("Path="+BASE, response.headers["set-cookie"])
         self.assertNotIn("Domain=", response.headers["set-cookie"])
         self.assertEqual(self.calls[-1][0], "application_finish")
         self.assertEqual(self.calls[-1][1]["outcome"], "completed")
@@ -166,13 +187,39 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         path = "/.well-known/oauth-protected-resource" + BASE + "/mcp"
         response = await self.client.get(path)
         self.assertEqual(response.status_code, 206)
-        self.assertEqual(self.captured[0].url.path, path)
+        self.assertEqual(self.captured[0].url.path, "/.well-known/oauth-protected-resource/mcp")
         self.assertTrue(self.calls[0][1]["public"])
-        self.assertEqual(self.calls[0][1]["project_id"], PROJECT)
+        self.assertEqual(self.calls[0][1]["project_slug"], SLUG)
+
+    async def test_root_query_and_metadata(self):
+        cases = [
+            (BASE, b"/"),
+            (BASE + "/", b"/"),
+            (BASE + "/a%20b?x=a%2Fb&x=2", b"/a%20b?x=a%2Fb&x=2"),
+            ("/.well-known/oauth-authorization-server" + BASE,
+             b"/.well-known/oauth-authorization-server"),
+            (BASE + "/.well-known/openid-configuration", b"/.well-known/openid-configuration"),
+        ]
+        for external, internal in cases:
+            with self.subTest(external=external):
+                self.assertEqual((await self.client.get(external)).status_code, 206)
+                self.assertEqual(self.captured[-1].url.raw_path, internal)
+                self.assertEqual(self.captured[-1].headers["x-forwarded-prefix"], BASE)
+
+    async def test_reserved_paths_do_not_reach_proxy(self):
+        for path in ("/oauth/authorize", "/oauth/token", "/hooks/alpha/media",
+                     "/mcp/anything", "/healthz/anything", "/api/v2",
+                     "/administration/anything",
+                     "/.well-known/oauth-protected-resource",
+                     "/.well-known/oauth-authorization-server/mcp/media"):
+            with self.subTest(path=path):
+                self.assertEqual((await self.client.get(path)).status_code, 404)
+        self.assertEqual(self.calls, [])
 
     def test_path_confusion_rejected(self):
         for path in (BASE+"/../admin", BASE+"/%2e%2e/admin", BASE+"/%2fadmin",
-                     BASE+"/%252e%252e", BASE+"//other", "/mcp", BASE+"/%00"):
+                     BASE+"/%252e%252e", BASE+"//other", "/mcp", BASE+"/%00",
+                     "/%66ita/media", "/fita/%6dedia", f"/{PROJECT}/media"):
             self.assertIsNone(route_identity(path.encode()), path)
 
 
@@ -191,12 +238,30 @@ class TopologyTests(unittest.TestCase):
 
 
 class WebTests(unittest.TestCase):
+    def test_public_devstack_routes_keep_precedence(self):
+        from starlette.testclient import TestClient
+        from devstack.public_app import create_app
+        from devstack.oauth_store import OAuthStore
+        with tempfile.TemporaryDirectory() as directory:
+            store = OAuthStore(Path(directory) / "oauth.db")
+            with patch("devstack.public_app.ingress_call") as broker:
+                app = create_app(HOST, mcp_enabled=True, webhooks_enabled=True,
+                                 applications_enabled=True, auth_store=store)
+                with TestClient(app, base_url="https://" + HOST) as client:
+                    self.assertEqual(client.get("/healthz").status_code, 200)
+                    self.assertEqual(client.get("/.well-known/oauth-protected-resource").status_code, 200)
+                    self.assertEqual(client.get("/.well-known/oauth-authorization-server").status_code, 200)
+                    self.assertEqual(client.post("/mcp").status_code, 401)
+                    self.assertEqual(client.get("/oauth/authorize").status_code, 400)
+                    self.assertEqual(client.post("/hooks/invalid/route").status_code, 404)
+                broker.assert_not_called()
+
     def test_configuration_csrf_and_literal_controller_contract(self):
         from devstack.api.http import create_app
         calls = []
         def transport(op, **fields):
             calls.append((op, fields))
-            return {"routes": [], "active": False} if op == "application_routes" else fields
+            return {"routes": [], "active": False, "project_slug": SLUG} if op == "application_routes" else fields
         app = create_app({"TESTING": True, "SECRET_KEY": "test",
                           "SESSION_COOKIE_SECURE": False}, transport=transport)
         client = app.test_client()

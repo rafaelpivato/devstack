@@ -26,13 +26,13 @@ class Handler(BaseHTTPRequestHandler):
  def do_GET(self):
   if self.path == '/health':
    return self.reply(200, b'ok')
-  if not self.path.startswith('/apps/') or self.headers.get('Authorization') != 'Bearer synthetic':
+  if self.path != '/video' or self.headers.get('X-Forwarded-Prefix') not in ('/alpha/media','/beta/media') or self.headers.get('Authorization') != 'Bearer synthetic':
    return self.reply(401, b'')
   if self.headers.get('Range') != 'bytes=0-5':
    return self.reply(400, b'')
   return self.reply(206, b'abcdef', 'bytes 0-5/12')
  def do_POST(self):
-  if not self.path.startswith('/apps/') or self.headers.get('Authorization') != 'Bearer synthetic':
+  if self.path != '/video' or self.headers.get('X-Forwarded-Prefix') not in ('/alpha/media','/beta/media') or self.headers.get('Authorization') != 'Bearer synthetic':
    return self.reply(401, b'')
   size = int(self.headers['Content-Length'])
   return self.reply(200, self.rfile.read(size))
@@ -72,7 +72,7 @@ def main():
             async def request(project, public, method="GET", **kwargs):
                 app=Starlette(routes=routes(HOST,public,ingress_call))
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="https://"+HOST) as client:
-                    return await client.request(method,f"/apps/{project}/media/video",**kwargs)
+                    return await client.request(method,f"/{project}/media/video",**kwargs)
 
             with patch("devstack.public_app.INGRESS_SOCKET", str(socket_path)):
                 try:
@@ -81,28 +81,28 @@ def main():
                     headers={"Authorization":"Bearer synthetic","Range":"bytes=0-5"}
                     # Disambiguate controller admission vs actual proxy transport.
                     # The fixture contains no credentials other than the synthetic token.
-                    admitted = ctl.application_routes.admit(a.id, "media", False)
+                    admitted = ctl.application_routes.admit(a.slug, "media", False)
                     ctl.application_routes.finish(admitted["lease"], "completed")
-                    admitted = ingress_call("application_admit", project_id=a.id, route="media", public=False)
+                    admitted = ingress_call("application_admit", project_slug=a.slug, route="media", public=False)
                     ingress_call("application_finish",lease=admitted["lease"],outcome="completed")
-                    response=asyncio.run(request(a.id,False,headers=headers))
+                    response=asyncio.run(request(a.slug,False,headers=headers))
                     assert response.status_code==206, (response.status_code, ctl.diagnostics.snapshot(5))
                     assert response.content == b"abcdef" and response.headers["content-range"]=="bytes 0-5/12"
-                    assert asyncio.run(request(a.id,True,headers=headers)).status_code==404
+                    assert asyncio.run(request(a.slug,True,headers=headers)).status_code==404
                     media=b"x"*1024*1024
                     async def source():
                         for start in range(0,len(media),65536):
                             yield media[start:start+65536]
-                    uploaded=asyncio.run(request(a.id,False,"POST",headers={"Authorization":"Bearer synthetic",
+                    uploaded=asyncio.run(request(a.slug,False,"POST",headers={"Authorization":"Bearer synthetic",
                         "Content-Length":str(len(media))},content=source()))
                     assert uploaded.status_code==200 and uploaded.content==media
                     ctl.coordinator.switch(b.id)
-                    assert asyncio.run(request(a.id,False,headers=headers)).status_code==404
-                    assert asyncio.run(request(b.id,True,headers=headers)).status_code==206
+                    assert asyncio.run(request(a.slug,False,headers=headers)).status_code==404
+                    assert asyncio.run(request(b.slug,True,headers=headers)).status_code==206
                     ctl.coordinator.switch(a.id)
-                    assert asyncio.run(request(a.id,False,headers=headers)).status_code==206
+                    assert asyncio.run(request(a.slug,False,headers=headers)).status_code==206
                     ctl.application_routes.remove(a.id,"media")
-                    assert asyncio.run(request(a.id,False,headers=headers)).status_code==404
+                    assert asyncio.run(request(a.slug,False,headers=headers)).status_code==404
                 finally:
                     server.shutdown()
                     thread.join(timeout=5)

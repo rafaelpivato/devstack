@@ -69,6 +69,17 @@ class ProjectRegistry:
             raise ProjectNotFound("Project not registered")
         return _project(row)
 
+    def get_by_slug(self, project_slug: str) -> Project:
+        slug(project_slug)
+        with self.database.transaction() as con:
+            row = con.execute(
+                "SELECT id,slug,name,created_at FROM projects WHERE slug=? AND status='ready'",
+                (project_slug,),
+            ).fetchone()
+        if row is None:
+            raise ProjectNotFound("Project not registered")
+        return _project(row)
+
     def rename(self, identifier: str, name: str) -> Project:
         project_id(identifier)
         display_name(name)
