@@ -16,9 +16,22 @@ import stat
 import subprocess
 import tempfile
 import time
+from uuid import uuid4
 
 REQUEST_DIR = Path("/run/devstack-update-request")
 REQUEST_FILE = REQUEST_DIR / "mcp-action"
+APPLICATION_REQUEST_DIR = Path("/run/devstack-control")
+APPLICATION_MARKER = "https-ingress-action"
+APPLICATION_RESULT_FILE = Path("/run/devstack-application-ingress-result.json")
+APPLICATION_ACTIONS = frozenset({
+    "enable_private_apps", "disable_private_apps", "enable_public_apps", "disable_public_apps",
+})
+_APPLICATION_RESULTS = {
+    "enable_private_apps": "private_apps_enabled",
+    "disable_private_apps": "private_apps_disabled",
+    "enable_public_apps": "public_apps_enabled",
+    "disable_public_apps": "public_apps_disabled",
+}
 RESULT_FILE = Path("/run/devstack-mcp-result.json")
 ENV_FILE = Path("/etc/devstack-mcp.env")
 SNAPSHOT_FILE = Path("/run/devstack-mcp-diagnostics.json")
@@ -60,7 +73,7 @@ WantedBy=multi-user.target
 """,
     "devstack-mcp-apply.service": """# Managed by DevStack v0.7+
 [Unit]
-Description=Apply a bounded private DevStack MCP exposure request
+Description=Apply a bounded DevStack ingress exposure request
 After=devstack-web-v2.service
 
 [Service]
@@ -104,6 +117,7 @@ After=devstack-web-v2.service
 
 [Path]
 PathExists=/run/devstack-update-request/mcp-action
+PathExists=/run/devstack-control/https-ingress-action
 Unit=devstack-mcp-apply.service
 
 [Install]
@@ -429,7 +443,9 @@ def apply_action(action: str) -> str:
     if action not in actions:
         raise MCPManagementError("invalid_action")
     name, enabled = actions[action]
-    update_preferences(name, enabled)
+    outcome = update_preferences(name, enabled)
+    if action in APPLICATION_ACTIONS and outcome == "awaiting_tailscale":
+        raise MCPManagementError("awaiting_tailscale")
     if name == "mcp" and enabled:
         return summary()["url"] or "enabled"
     if name == "webhooks" and enabled:
@@ -438,8 +454,154 @@ def apply_action(action: str) -> str:
 
 
 
+def _application_directory(directory: Path, owner: int) -> None:
+    """The controller owns this directory; IPC peers must not write there."""
+    try:
+        metadata = directory.lstat()
+    except OSError as exc:
+        raise MCPManagementError("request_directory_unavailable") from exc
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != owner
+            or stat.S_IMODE(metadata.st_mode) not in (0o700, 0o750, 0o755)):
+        raise MCPManagementError("request_directory_unsafe")
+
+
+def _application_request(data: bytes) -> dict:
+    try:
+        value = json.loads(data)
+        if (not isinstance(value, dict) or set(value) != {"action", "request_id"}
+                or not isinstance(value["action"], str) or value["action"] not in APPLICATION_ACTIONS
+                or not isinstance(value["request_id"], str)
+                or not re.fullmatch(r"[a-f0-9]{32}", value["request_id"])):
+            raise ValueError
+        return value
+    except (ValueError, TypeError, UnicodeError) as exc:
+        raise MCPManagementError("request_invalid") from exc
+
+
+def queue_application_action(action: str, directory: Path | None = None) -> dict:
+    """Controller-only handoff. No web-write access, URLs or generic host verbs."""
+    if not isinstance(action, str) or action not in APPLICATION_ACTIONS:
+        raise MCPManagementError("invalid_action")
+    directory = APPLICATION_REQUEST_DIR if directory is None else Path(directory)
+    _application_directory(directory, os.getuid())
+    receipt = {"action": action, "request_id": uuid4().hex}
+    temp = None
+    try:
+        descriptor, name = tempfile.mkstemp(prefix=".https-ingress-", dir=directory)
+        temp = Path(name)
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(json.dumps(receipt, separators=(",", ":")).encode("ascii"))
+            output.flush()
+            os.fsync(output.fileno())
+        # Atomically publish one complete request; never replace a pending one.
+        os.link(temp, directory / APPLICATION_MARKER)
+    except FileExistsError as exc:
+        raise MCPManagementError("request_pending") from exc
+    except OSError as exc:
+        raise MCPManagementError("request_failed") from exc
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    return {**receipt, "request_pending": True}
+
+
+def _read_application_marker(directory: Path, owner: int) -> dict:
+    _application_directory(directory, owner)
+    marker = directory / APPLICATION_MARKER
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(marker, flags), "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != owner
+                    or stat.S_IMODE(metadata.st_mode) != 0o600):
+                raise MCPManagementError("request_invalid")
+            data = stream.read(257)
+            if len(data) > 256:
+                raise MCPManagementError("request_invalid")
+        return _application_request(data)
+    except OSError as exc:
+        raise MCPManagementError("request_invalid") from exc
+
+
+def apply_application_pending(directory: Path | None = None, owner: int | None = None) -> None:
+    """Same root service, independently checked controller-owned narrow marker."""
+    directory = APPLICATION_REQUEST_DIR if directory is None else Path(directory)
+    if owner is None:
+        owner = pwd.getpwnam("devstackctl").pw_uid
+    _application_directory(directory, owner)
+    marker = directory / APPLICATION_MARKER
+    receipt = None
+    try:
+        receipt = _read_application_marker(directory, owner)
+        action = receipt["action"]
+        log_event("funnel_" + action + "_requested")
+        apply_action(action)
+        code = _APPLICATION_RESULTS[action]
+        atomic_result_file(APPLICATION_RESULT_FILE, {**receipt, "status": "succeeded", "code": code})
+        result_record(code)
+        log_event("funnel_" + action + "_succeeded")
+    except Exception as exc:
+        code = exc.code if isinstance(exc, MCPManagementError) else "request_failed"
+        if receipt is not None:
+            atomic_result_file(APPLICATION_RESULT_FILE, {**receipt, "status": "failed", "code": code})
+        result_record(code)
+        log_event("funnel_error_" + code)
+        raise MCPManagementError(code) from exc
+    finally:
+        # Retain the marker (and reject racing writers) until reconciliation
+        # and its receipt are complete, including failures.
+        marker.unlink(missing_ok=True)
+
+
+def application_ingress_status(directory: Path | None = None) -> dict:
+    """Controller exposes only bounded intent, verified map URLs, and receipts."""
+    from devstack.networking import summary, read_preferences
+    directory = APPLICATION_REQUEST_DIR if directory is None else Path(directory)
+    state = summary()
+    if state["phase"] == "unknown":
+        # Preserve saved intent even while Tailscale cannot report the map.
+        try:
+            prefs = read_preferences()
+        except MCPManagementError:
+            prefs = None
+        for key in ("private_apps", "public_apps"):
+            state[key] = bool(prefs.get(key)) if prefs is not None else None
+    pending = None
+    marker = directory / APPLICATION_MARKER
+    if marker.exists() or marker.is_symlink():
+        try:
+            pending = _read_application_marker(directory, os.getuid())
+        except MCPManagementError:
+            pass
+    result = None
+    try:
+        raw = json.loads(APPLICATION_RESULT_FILE.read_text(encoding="utf-8"))
+        if (isinstance(raw, dict) and set(raw) == {"action", "request_id", "status", "code"}
+                and raw["status"] in ("succeeded", "failed")
+                and isinstance(raw["code"], str) and re.fullmatch(r"[a-z_]{1,55}", raw["code"])):
+            result = {**_application_request(json.dumps({
+                "action": raw["action"], "request_id": raw["request_id"]
+            }).encode()), "status": raw["status"], "code": raw["code"]}
+    except (OSError, ValueError, TypeError, MCPManagementError):
+        pass
+    return {
+        "network_phase": state["phase"],
+        "private_apps_enabled": state.get("private_apps", False),
+        "public_apps_enabled": state.get("public_apps", False),
+        "private_apps_url": state.get("private_apps_url"),
+        "public_apps_url": state.get("public_apps_url"),
+        "request_pending": marker.exists() or marker.is_symlink(),
+        "pending_request": pending,
+        "last_request": result,
+    }
+
+
 def apply_pending() -> None:
-    """Consume and validate one operator action from a private web-owned file."""
+    """Consume one fixed action; the same root watcher serves both authorities."""
+    if not (REQUEST_FILE.exists() or REQUEST_FILE.is_symlink()):
+        if (APPLICATION_REQUEST_DIR / APPLICATION_MARKER).exists() or (APPLICATION_REQUEST_DIR / APPLICATION_MARKER).is_symlink():
+            apply_application_pending()
+        return
     try:
         metadata = REQUEST_FILE.lstat()
         if (not stat.S_ISREG(metadata.st_mode) or
@@ -558,7 +720,7 @@ def status() -> dict:
         "public_apps_enabled": state.get("public_apps", False),
         "private_apps_url": state.get("private_apps_url"),
         "public_apps_url": state.get("public_apps_url"),
-        "request_pending": REQUEST_FILE.exists(),
+        "request_pending": REQUEST_FILE.exists() or (APPLICATION_REQUEST_DIR / APPLICATION_MARKER).exists(),
         "request_state": request_state(),
         "last_result": code,
         "installed": Path("/etc/systemd/system/devstack-mcp-apply.path").is_file(),
@@ -619,6 +781,8 @@ def install_units(root: Path = Path("/opt/devstack"),
         run_command("systemctl", "daemon-reload", timeout=25)
         run_command("systemctl", "enable", "--now", "devstack-mcp-apply.path",
                     timeout=25)
+        # Reload an already-running path unit so it watches the new marker.
+        run_command("systemctl", "--no-block", "restart", "devstack-mcp-apply.path", timeout=8)
         run_command("systemctl", "enable", "--now", "devstack-mcp-diagnostics.timer",
                     timeout=25)
         run_command("systemctl", "enable", "--now", "devstack-tailscale-rename.path",

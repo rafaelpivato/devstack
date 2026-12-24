@@ -11,7 +11,11 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
-from devstack.ipc.client import send, ControllerUnavailable, ControllerRejected
+from devstack.ipc.client import send_payload, ControllerUnavailable, ControllerRejected
+from devstack.domain.models import slug
+from devstack.application_paths import (
+    validate_route_settings, ROUTE_NAME, application_slug, MAX_ROUTES,
+)
 
 PROJECT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z", re.I)
 CONTAINER_ID = re.compile(r"[a-f0-9]{64}\Z")
@@ -68,13 +72,13 @@ class MCPReadClient:
         self.socket_path = Path(socket_path)
         self.transport = transport
 
-    def _call(self, operation: str, *, timeout: int = 30, **fields) -> dict:
+    def _call(self, operation: str, *, ipc_timeout: int = 30, **fields) -> dict:
         """Use the exact same versioned Unix IPC contract as Web and CLI."""
-        if type(timeout) is not int or not 1 <= timeout <= 240:
+        if type(ipc_timeout) is not int or not 1 <= ipc_timeout <= 240:
             raise MCPReadError("invalid_timeout")
         try:
             result = (self.transport(operation, **fields) if self.transport is not None
-                      else send(self.socket_path, operation, timeout=timeout, **fields))
+                      else send_payload(self.socket_path, {"op": operation, **fields}, timeout=ipc_timeout))
             if not isinstance(result, dict):
                 raise MCPReadError("invalid_controller_response")
             return result
@@ -84,7 +88,7 @@ class MCPReadClient:
 
     def probe(self) -> str:
         try:
-            result = self._call("health", timeout=2)
+            result = self._call("health", ipc_timeout=2)
             return "connected" if result.get("alive") is True else "unavailable"
         except MCPReadError as exc:
             return ("recovery_required" if str(exc).startswith("controller_rejected_")
@@ -159,7 +163,7 @@ class MCPReadClient:
         if not any(row.get("id") == repo for row in detail["repositories"]):
             raise MCPReadError("repository_not_in_project")
         name = next(row["name"] for row in detail["repositories"] if row["id"] == repo)
-        data = self._call("repository_status", project_id=target, repository_id=repo, timeout=30)
+        data = self._call("repository_status", project_id=target, repository_id=repo, ipc_timeout=30)
         status = _fields(data, ("branch", "head", "upstream", "ahead", "behind",
                                 "dirty", "status", "working_tree", "staged", "unstaged",
                                 "untracked", "detached"))
@@ -172,7 +176,7 @@ class MCPReadClient:
 
     def services(self, project_id: str) -> dict:
         target = _uuid(project_id)
-        data = self._call("services", project_id=target, timeout=60)
+        data = self._call("services", project_id=target, ipc_timeout=60)
         if data.get("project_id") != target:
             raise MCPReadError("project_identity_mismatch")
         services = data.get("services", [])
@@ -188,7 +192,7 @@ class MCPReadClient:
             raise MCPReadError("invalid_tail")
         # Existing controller validates active project, activation generation,
         # project-owned Compose labels, and exact container identity.
-        data = self._call("service_logs", project_id=target, container_id=container, tail=tail, timeout=30)
+        data = self._call("service_logs", project_id=target, container_id=container, tail=tail, ipc_timeout=30)
         if data.get("container_id") != container or not isinstance(data.get("service"), str):
             raise MCPReadError("container_identity_mismatch")
         return {**self._project(target, "service_logs", container, data["service"]),
@@ -264,7 +268,7 @@ class MCPReadClient:
         if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{32}", key):
             raise MCPReadError("invalid_request_key")
         receipt = self._call("transition_submit", action=action,
-                             project_id=project_id, request_key=key, timeout=30)
+                             project_id=project_id, request_key=key, ipc_timeout=30)
         if receipt.get("action") != action or receipt.get("project_id") != project_id:
             raise MCPReadError("transition_identity_mismatch")
         return {**context, "operation": _fields(receipt, (
@@ -291,7 +295,7 @@ class MCPReadClient:
         if name is None:
             raise MCPReadError("repository_not_in_project")
         data = self._call("repository_check", project_id=target,
-                          repository_id=repo, timeout=180)
+                          repository_id=repo, ipc_timeout=180)
         return {**self._project(target, "repository", repo, name),
                 "repository_status": _fields(data, (
                     "branch", "head", "upstream", "ahead", "behind", "dirty")),
@@ -312,7 +316,7 @@ class MCPReadClient:
         # Controller enforces clean worktree, matching HEAD, coordinator lock,
         # active-project reconciliation and configured service reactions.
         data = self._call("repository_update", project_id=target,
-                          repository_id=repo, expected_head=expected_head, timeout=180)
+                          repository_id=repo, expected_head=expected_head, ipc_timeout=180)
         return {**self._project(target, "repository", repo, name),
                 "previous_head": expected_head,
                 "repository_status": _fields(data, (
@@ -331,7 +335,7 @@ class MCPReadClient:
         # Controller verifies active generation, configured Compose service
         # and maintenance admission; it owns the resulting asynchronous job.
         result = self._call("compose_service", project_id=target,
-                            service=service, action=action, timeout=30)
+                            service=service, action=action, ipc_timeout=30)
         if not isinstance(result.get("job_id"), str):
             raise MCPReadError("invalid_job_receipt")
         return {**self._project(target, "service", service, service),
@@ -345,7 +349,7 @@ class MCPReadClient:
         detail = self.project(target)
         if not any(row.get("name") == task_name for row in detail["tasks"]):
             raise MCPReadError("task_not_in_project")
-        result = self._call("task", project_id=target, name=task_name, timeout=30)
+        result = self._call("task", project_id=target, name=task_name, ipc_timeout=30)
         return {**self._project(target, "task", source_name=task_name),
                 "job_id": _uuid(result["job_id"]), "status": "submitted"}
 
@@ -360,7 +364,7 @@ class MCPReadClient:
 
     def cancel_job(self, project_id: str, job_id: str) -> dict:
         target, job = _uuid(project_id), _uuid(job_id)
-        data = self._call("job_cancel", project_id=target, id=job, timeout=60)
+        data = self._call("job_cancel", project_id=target, id=job, ipc_timeout=60)
         if data.get("id") != job or data.get("project_id") != target:
             raise MCPReadError("job_identity_mismatch")
         return {**self._project(target, "job", job),
@@ -456,7 +460,7 @@ class MCPReadClient:
         repo = self._repo_identity(target, repository_id)[1] if repository_id else None
         result = self._call("branch_preview", project_id=target,
                             branch=_short_text(branch, "branch", 200), repository_id=repo,
-                            timeout=180)
+                            ipc_timeout=180)
         if result.get("project_id") != target or result.get("repository_id") != repo:
             raise MCPReadError("branch_identity_mismatch")
         return {**self._project(target, "branch_preview", repo), "preview": result}
@@ -467,7 +471,7 @@ class MCPReadClient:
         repo = self._repo_identity(target, repository_id)[1] if repository_id else None
         result = self._call("branch_apply", project_id=target,
                             branch=_short_text(branch, "branch", 200),
-                            repository_id=repo, revision=_revision(revision), timeout=180)
+                            repository_id=repo, revision=_revision(revision), ipc_timeout=180)
         if result.get("project_id") != target:
             raise MCPReadError("branch_identity_mismatch")
         return {**self._project(target, "branch", repo), "result": result}
@@ -524,7 +528,7 @@ class MCPReadClient:
         if revision != "none":
             _revision(revision)
         result = self._call("compose_save", project_id=target, content=content,
-                            revision=revision, timeout=180)
+                            revision=revision, ipc_timeout=180)
         return {**self._project(target, "compose_config"), "result": result}
 
     def project_settings(self, project_id: str) -> dict:
@@ -543,7 +547,7 @@ class MCPReadClient:
             raise MCPReadError("invalid_settings")
         result = self._call("settings_replace_checked", project_id=target,
                             revision=revision, applications=applications, tasks=tasks,
-                            timeout=180)
+                            ipc_timeout=180)
         return {**self._project(target, "project_settings"), "result": result}
 
     def source_review(self, project_id: str) -> dict:
@@ -558,8 +562,81 @@ class MCPReadClient:
             raise MCPReadError("invalid_source_selection")
         result = self._call("source_apply", project_id=target,
                             revision=_revision(revision),
-                            selected=selected, overwrites=overwrites, timeout=180)
+                            selected=selected, overwrites=overwrites, ipc_timeout=180)
         return {**self._project(target, "source_review"), "result": result}
+
+    def https_routes(self, project_id: str) -> dict:
+        target = _uuid(project_id)
+        result = self._call("application_routes", project_id=target)
+        project_slug = result.get("project_slug")
+        try:
+            slug(project_slug)
+            # Reserved project slugs may exist with no application routes.
+            if result.get("routes"):
+                application_slug(project_slug)
+        except (TypeError, ValueError) as exc:
+            raise MCPReadError("invalid_https_project") from exc
+        routes = result.get("routes")
+        if not isinstance(routes, list) or len(routes) > MAX_ROUTES:
+            raise MCPReadError("invalid_https_routes")
+        clean = []
+        for row in routes:
+            if not isinstance(row, dict):
+                raise MCPReadError("invalid_https_route")
+            fields = _fields(row, ("route", "service", "port", "public", "body_limit", "timeout"))
+            try:
+                validate_route_settings(**fields)
+            except (TypeError, ValueError) as exc:
+                raise MCPReadError("invalid_https_route") from exc
+            clean.append({**fields, "path": "/" + project_slug + "/" + fields["route"] + "/"})
+        return {**self._project(target, "https_routes"), "project_slug": project_slug,
+                "active": result.get("active") is True, "routes": clean}
+
+    def https_route_upsert(self, project_id: str, route: str, service: str,
+                           port: int, public: bool, body_limit: int, timeout: int) -> dict:
+        target = _uuid(project_id)
+        try:
+            validate_route_settings(route, service, port, public, body_limit, timeout)
+        except ValueError as exc:
+            raise MCPReadError("invalid_https_route") from exc
+        fields = {"route": route, "service": service, "port": port, "public": public,
+                  "body_limit": body_limit, "timeout": timeout}
+        result = self._call("application_route_upsert", project_id=target, **fields)
+        if any(result.get(key) != value for key, value in fields.items()):
+            raise MCPReadError("invalid_https_route_receipt")
+        return {**self._project(target, "https_route", source_name=route), "route": fields}
+
+    def https_route_remove(self, project_id: str, route: str) -> dict:
+        target = _uuid(project_id)
+        if not isinstance(route, str) or not ROUTE_NAME.fullmatch(route):
+            raise MCPReadError("invalid_https_route")
+        result = self._call("application_route_remove", project_id=target, route=route)
+        if result.get("removed") is not True:
+            raise MCPReadError("invalid_https_route_receipt")
+        return {**self._project(target, "https_route", source_name=route), "removed": True}
+
+    def https_ingress_status(self) -> dict:
+        result = self._call("application_ingress_status")
+        return self._global("https_ingress", {"ingress": _fields(result, (
+            "network_phase", "private_apps_enabled", "public_apps_enabled",
+            "private_apps_url", "public_apps_url", "request_pending", "pending_request", "last_request",
+        ))})
+
+    def https_ingress_request(self, transport: str, enabled: bool) -> dict:
+        if transport not in ("private", "public") or type(enabled) is not bool:
+            raise MCPReadError("invalid_https_ingress_action")
+        action = ("enable_" if enabled else "disable_") + transport + "_apps"
+        result = self._call("application_ingress_request", action=action)
+        error = result.get("error")
+        if isinstance(error, str) and re.fullmatch(r"[a-z_]{1,55}", error):
+            raise MCPReadError("https_ingress_" + error)
+        if (result.get("request_pending") is not True or result.get("action") != action
+                or not isinstance(result.get("request_id"), str)
+                or not re.fullmatch(r"[a-f0-9]{32}", result["request_id"])):
+            raise MCPReadError("invalid_https_ingress_receipt")
+        return self._global("https_ingress", {"request": _fields(result, (
+            "action", "request_id", "request_pending",
+        ))})
 
     def webhooks(self, project_id: str) -> dict:
         target = _uuid(project_id)

@@ -23,6 +23,9 @@ from devstack.projects.workspaces import WorkspaceStore
 from devstack.storage.database import Database
 from devstack.storage.projects import ProjectRegistry
 from devstack.diagnostics import DiagnosticStore
+from devstack.mcp_management import (
+    APPLICATION_REQUEST_DIR, MCPManagementError, application_ingress_status, queue_application_action,
+)
 from .coordinator import Coordinator
 from .docker import DockerBackend
 from .jobs import JobSupervisor
@@ -48,7 +51,9 @@ _MAX_MESSAGE = MAX_MESSAGE
 
 
 class Controller:
-    def __init__(self, database: Database, workspaces: WorkspaceStore, backend=None):
+    def __init__(self, database: Database, workspaces: WorkspaceStore, backend=None,
+                 *, application_request_dir: Path = APPLICATION_REQUEST_DIR):
+        self.application_request_dir = Path(application_request_dir)
         self.registry = ProjectRegistry(database)
         self.diagnostics = DiagnosticStore(database.path.parent / 'control-diagnostics.sqlite3')
         self.provisioner = ProjectProvisioner(self.registry, workspaces)
@@ -86,7 +91,8 @@ class Controller:
             return protocol_info()
         # A committed but incompletely published sync is a global barrier.
         # The operator can explicitly request reconciliation/replay.
-        if (operation not in {"reconcile", "transition_status", "transition_list", "diagnostics_snapshot"}
+        if (operation not in {"reconcile", "transition_status", "transition_list", "diagnostics_snapshot",
+                              "application_ingress_status", "application_ingress_request"}
                 and not (operation == "transition_submit" and
                          request["action"] == "reconcile")):
             with self.registry.database.transaction() as con:
@@ -268,6 +274,20 @@ class Controller:
                 request["project_id"], request["applications"], request["tasks"],
                 expected_revision=request["revision"],
             )
+        if operation == "application_ingress_status":
+            return application_ingress_status(self.application_request_dir)
+        if operation == "application_ingress_request":
+            try:
+                receipt = queue_application_action(request["action"], self.application_request_dir)
+                code = "application-ingress-request-queued"
+            except MCPManagementError as exc:
+                receipt = {"request_pending": False, "error": exc.code}
+                code = "application-ingress-request-rejected"
+            try:
+                self.diagnostics.record("controller", code, "warning" if "error" in receipt else "info")
+            except Exception:
+                pass
+            return receipt
         if operation == "application_routes":
             return self.application_routes.list(request["project_id"])
         if operation == "application_route_upsert":
@@ -514,7 +534,7 @@ def main():
     with exclusive_daemon(args.state):
         database = Database(args.state / "control.sqlite3")
         workspaces = WorkspaceStore(args.state / "projects")
-        controller = Controller(database, workspaces)
+        controller = Controller(database, workspaces, application_request_dir=args.socket.parent)
         controller.transitions.recover_interrupted()
         # Exclusive daemon lifetime lock guarantees that all handlers from an
         # earlier supervisor are gone. Their leases cannot be active now.
