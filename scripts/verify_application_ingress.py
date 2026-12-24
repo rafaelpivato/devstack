@@ -79,8 +79,14 @@ def main():
                     ctl.coordinator.reconcile()
                     ctl.coordinator.activate(a.id)
                     headers={"Authorization":"Bearer synthetic","Range":"bytes=0-5"}
+                    # Disambiguate controller admission vs actual proxy transport.
+                    # The fixture contains no credentials other than the synthetic token.
+                    admitted = ctl.application_routes.admit(a.id, "media", False)
+                    ctl.application_routes.finish(admitted["lease"], "completed")
+                    admitted = ingress_call("application_admit", project_id=a.id, route="media", public=False)
+                    ingress_call("application_finish",lease=admitted["lease"],outcome="completed")
                     response=asyncio.run(request(a.id,False,headers=headers))
-                    assert response.status_code==206, response.status_code
+                    assert response.status_code==206, (response.status_code, ctl.diagnostics.snapshot(5))
                     assert response.content == b"abcdef" and response.headers["content-range"]=="bytes 0-5/12"
                     assert asyncio.run(request(a.id,True,headers=headers)).status_code==404
                     media=b"x"*1024*1024
