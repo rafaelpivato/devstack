@@ -88,6 +88,28 @@ class ControllerRoutes(unittest.TestCase):
         with self.assertRaises(WebhookNotFound):
             self.routes.admit("oauth", "media", True)
 
+    def test_unavailable_project_checks_route_exposure_first(self):
+        self.routes.configure(self.a, "public", "web", 8000, True, 1000, 20)
+        self.routes.configure(self.a, "private", "web", 8000, False, 1000, 20)
+        states = [("inactive", None, None), ("switching", self.a, None),
+                  ("active", self.b, "b"*32)]
+        with patch.object(self.controller.application_routes.backend, "application_target") as target:
+            for phase, identifier, generation in states:
+                self.controller.coordinator._update(phase, identifier, generation)
+                for route, public, error in (
+                        ("public", True, WebhookInactive),
+                        ("public", False, WebhookInactive),
+                        ("private", False, WebhookInactive),
+                        ("private", True, WebhookNotFound),
+                        ("missing", True, WebhookNotFound),
+                        ("missing", False, WebhookNotFound)):
+                    with self.subTest(phase=phase, route=route, public=public):
+                        with self.assertRaises(error):
+                            self.routes.admit("alpha", route, public)
+            target.assert_not_called()
+        with self.controller.registry.database.transaction() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM webhook_leases").fetchone()[0], 0)
+
     def test_validation_and_shared_lease_drain(self):
         for row in [("bad/name", "web", 8000, False, 1000, 20),
                     ("ok", "evil", 8000, False, 1000, 20),

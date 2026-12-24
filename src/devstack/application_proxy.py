@@ -235,7 +235,7 @@ class ProjectProxy:
                 raise RuntimeError("Application stream terminated") from None
             status = (413 if isinstance(exc, BodyTooLarge) else
                       404 if isinstance(exc, IngressRejected) and exc.code in
-                      {"WebhookNotFound", "ProjectNotFound", "WebhookInactive"} else
+                      {"WebhookNotFound", "ProjectNotFound"} else
                       504 if isinstance(exc, TimeoutError) else 503)
             await Response(status_code=status)(scope, receive, send)
         finally:

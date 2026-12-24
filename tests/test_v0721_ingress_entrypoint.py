@@ -55,14 +55,14 @@ class DeployedGatewayRejections(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_entrypoint_rejections(self):
         app = deployed_app("devstack.public_app")
-        for code, expected in (("WebhookNotFound", 404), ("WebhookInactive", 404),
+        for code, expected in (("WebhookNotFound", 404), ("WebhookInactive", 503),
                                ("ProjectNotFound", 404), ("WebhookBusy", 503)):
             with self.subTest(code=code):
                 await self.reject(app, True, code, expected)
 
     async def test_private_entrypoint_rejections(self):
         app = deployed_app("devstack.application_proxy")
-        for code, expected in (("WebhookNotFound", 404), ("WebhookInactive", 404),
+        for code, expected in (("WebhookNotFound", 404), ("WebhookInactive", 503),
                                ("ProjectNotFound", 404), ("WebhookBusy", 503)):
             with self.subTest(code=code):
                 await self.reject(app, False, code, expected)
