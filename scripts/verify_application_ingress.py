@@ -124,10 +124,18 @@ def main():
                         "Content-Length":str(len(media))},content=source()))
                     assert uploaded.status_code==200 and uploaded.content==media
                     ctl.coordinator.switch(b.id)
-                    assert asyncio.run(request(a.slug,False,headers=headers)).status_code==404
-                    assert asyncio.run(request(b.slug,True,headers=headers)).status_code==206
+                    # Authorized routes are temporarily unavailable after switching;
+                    # private-only routes must remain hidden on public HTTPS.
+                    for project, public, expected in ((a.slug, False, 503), (a.slug, True, 404),
+                                                      (b.slug, True, 206)):
+                        response = asyncio.run(request(project, public, headers=headers))
+                        assert response.status_code == expected, (
+                            project, public, expected, response.status_code, ctl.diagnostics.snapshot(5))
                     ctl.coordinator.switch(a.id)
-                    assert asyncio.run(request(a.slug,False,headers=headers)).status_code==206
+                    for project, public, expected in ((a.slug, False, 206), (b.slug, True, 503)):
+                        response = asyncio.run(request(project, public, headers=headers))
+                        assert response.status_code == expected, (
+                            project, public, expected, response.status_code, ctl.diagnostics.snapshot(5))
                     ctl.application_routes.remove(a.id,"media")
                     assert asyncio.run(request(a.slug,False,headers=headers)).status_code==404
                 finally:

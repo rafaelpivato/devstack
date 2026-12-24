@@ -90,13 +90,14 @@ class ApplicationRoutes:
         with self.coordinator.locked():
             identifier = self.registry.get_by_slug(project_slug).id
             state = self.coordinator.status()
-            if state["phase"] != "active" or state["project_id"] != identifier or not state["generation"]:
-                raise WebhookInactive("Inactive application project")
             with self.database.transaction() as con:
                 row = con.execute("SELECT * FROM application_routes WHERE project_id=? AND route=?",
                                   (identifier, route)).fetchone()
                 if row is None or (public and not row["public"]):
                     raise WebhookNotFound("Unknown application route")
+                # Only a route authorized on this transport may reveal unavailability.
+                if state["phase"] != "active" or state["project_id"] != identifier or not state["generation"]:
+                    raise WebhookInactive("Inactive application project")
                 if con.execute("SELECT 1 FROM source_sync_pending LIMIT 1").fetchone():
                     raise WebhookInactive("Pending source recovery")
                 if con.execute("SELECT 1 FROM jobs WHERE project_id=? AND kind='compose' "
