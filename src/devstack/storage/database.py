@@ -85,6 +85,17 @@ _SCHEMA = (
            project_id TEXT NOT NULL REFERENCES projects(id),
            generation TEXT NOT NULL,
            started_ns INTEGER NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS application_routes (
+           project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+           route TEXT NOT NULL, service TEXT NOT NULL,
+           port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+           public INTEGER NOT NULL CHECK(public IN (0,1)),
+           body_limit INTEGER NOT NULL, timeout INTEGER NOT NULL,
+           revision TEXT NOT NULL, PRIMARY KEY(project_id,route))""",
+    """CREATE TABLE IF NOT EXISTS application_route_leases (
+           lease TEXT PRIMARY KEY REFERENCES webhook_leases(id) ON DELETE CASCADE,
+           route TEXT NOT NULL, revision TEXT NOT NULL,
+           public INTEGER NOT NULL CHECK(public IN (0,1)))""",
     """CREATE TABLE IF NOT EXISTS repository_add_operations (
            id TEXT PRIMARY KEY,
            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,

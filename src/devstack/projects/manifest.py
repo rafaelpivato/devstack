@@ -7,6 +7,9 @@ import re
 import tomllib
 
 from devstack.adapters.github import GitHubSourceError, parse_github_url
+from devstack.application_paths import (
+    DEFAULT_BODY_LIMIT, DEFAULT_TIMEOUT, MAX_ROUTES, validate_route_settings,
+)
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
 _MAX_FILE = 128 * 1024
@@ -22,6 +25,16 @@ class ApplicationSpec:
     service: str = ""
     port: int | None = None
     url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HTTPSRouteSpec:
+    name: str
+    service: str
+    port: int
+    public: bool = False
+    body_limit: int = DEFAULT_BODY_LIMIT
+    timeout: int = DEFAULT_TIMEOUT
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +60,7 @@ class ProjectTemplate:
     tasks: tuple[TaskSpec, ...]
     managed_files: dict[str, bytes]
     repositories: tuple[RepositorySpec, ...] = ()
+    https_routes: tuple[HTTPSRouteSpec, ...] = ()
 
 
 def _name(value: object, label: str, *, max_length: int = 80) -> str:
@@ -120,13 +134,25 @@ def application_row(name: str, service: str, port: int | None, url: str | None) 
     }
 
 
-def _apps(raw: bytes) -> tuple[ApplicationSpec, ...]:
+def _project(raw: bytes) -> tuple[tuple[ApplicationSpec, ...], tuple[HTTPSRouteSpec, ...]]:
+    """Parse project declarations together; either collection may be empty."""
     parsed = _toml(raw)
-    if set(parsed) != {"applications"} or not isinstance(parsed["applications"], list):
-        raise ManifestError("Project template must contain only [[applications]]")
+    if (not parsed or set(parsed) - {"applications", "https_routes"}
+            or any(not isinstance(value, list) for value in parsed.values())):
+        raise ManifestError("Project template must contain applications and/or https_routes")
+    applications = _application_specs(parsed.get("applications", []))
+    routes = _https_route_specs(parsed.get("https_routes", []))
+    return applications, routes
+
+
+def _apps(raw: bytes) -> tuple[ApplicationSpec, ...]:
+    return _project(raw)[0]
+
+
+def _application_specs(rows: list) -> tuple[ApplicationSpec, ...]:
     result = []
     seen = set()
-    for row in parsed["applications"]:
+    for row in rows:
         if not isinstance(row, dict) or set(row) not in (
             {"name", "url"}, {"name", "service"}, {"name", "service", "port"},
         ):
@@ -151,6 +177,29 @@ def _apps(raw: bytes) -> tuple[ApplicationSpec, ...]:
         result.append(ApplicationSpec(name, service, port, url))
     if len(result) > 30:
         raise ManifestError("Too many applications")
+    return tuple(result)
+
+
+def _https_route_specs(rows: list) -> tuple[HTTPSRouteSpec, ...]:
+    if len(rows) > MAX_ROUTES:
+        raise ManifestError("Too many HTTPS routes")
+    result = []
+    seen = set()
+    for row in rows:
+        if (not isinstance(row, dict)
+                or not {"name", "service", "port"}.issubset(row)
+                or set(row) - {"name", "service", "port", "public", "body_limit", "timeout"}):
+            raise ManifestError("Invalid HTTPS route declaration")
+        spec = HTTPSRouteSpec(**row)
+        try:
+            validate_route_settings(spec.name, spec.service, spec.port, spec.public,
+                                    spec.body_limit, spec.timeout)
+        except ValueError as exc:
+            raise ManifestError("Invalid HTTPS route settings") from exc
+        if spec.name in seen:
+            raise ManifestError("Duplicate HTTPS route name")
+        seen.add(spec.name)
+        result.append(spec)
     return tuple(result)
 
 
@@ -252,7 +301,7 @@ def parse_template(source: Path) -> ProjectTemplate:
     task_raw = _read(config, "tasks.toml")
     compose_raw = _read(config, "compose.yaml")
     repositories_raw = _read(config, "repositories.toml")
-    applications = _apps(app_raw)
+    applications, https_routes = _project(app_raw)
     tasks = _tasks(task_raw) if task_raw is not None else ()
     files = {"project.toml": app_raw}
     if task_raw is not None:
@@ -265,4 +314,4 @@ def parse_template(source: Path) -> ProjectTemplate:
         files["compose.yaml"] = compose_raw
     repositories = (_repositories(repositories_raw)
                     if repositories_raw is not None else ())
-    return ProjectTemplate(applications, tasks, files, repositories)
+    return ProjectTemplate(applications, tasks, files, repositories, https_routes)

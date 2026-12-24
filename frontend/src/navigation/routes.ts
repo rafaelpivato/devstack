@@ -14,7 +14,7 @@ export type AppRoute =
   | {kind: "entry"} | {kind:"projects"}
   | {kind:"project-create"} | {kind:"project-import"} | {kind:"project-import-receipt"; operationId:string}
   | {kind:"administration"} | {kind:"admin-detail";screen:"ssh"|"updates"|"diagnostics"|"mcp"|"network"}
-  | {kind:"config-detail";projectId:string;screen:"compose"|"definitions"|"webhooks"|"name"}
+  | {kind:"config-detail";projectId:string;screen:"compose"|"definitions"|"webhooks"|"https-routes"|"name"}
   | {kind:"project"; projectId:string}
   | {kind:"lane"; projectId:string; lane:Lane}
   | {kind:"repository"; projectId:string; repositoryId:string}
@@ -83,7 +83,7 @@ export function globalActionUrl(action:"deactivate"|"reconcile"):string {
 export const OPERATIONS_URL=ROUTE_PREFIX+"/runtime/operations";
 export const ADMIN_ROOT=ROUTE_PREFIX+"/administration";
 export function adminUrl(screen:"ssh"|"updates"|"diagnostics"|"mcp"|"network"):string{return ADMIN_ROOT+"/"+screen;}
-export function configUrl(id:string,screen:"compose"|"definitions"|"webhooks"|"name"):string {
+export function configUrl(id:string,screen:"compose"|"definitions"|"webhooks"|"https-routes"|"name"):string {
   return laneUrl(id,"configuration")+"/"+screen;
 }
 export function routeFor(pathname: string): AppRoute {
@@ -119,8 +119,8 @@ export function routeFor(pathname: string): AppRoute {
   if (segments.length === 2 && isLane(segments[1]))
     return {kind:"lane", projectId, lane: segments[1]};
   if(segments.length===3 && segments[1]==="configuration" &&
-    ["compose","definitions","webhooks","name"].includes(segments[2]))
-    return {kind:"config-detail",projectId,screen:segments[2] as "compose"|"definitions"|"webhooks"|"name"};
+    ["compose","definitions","webhooks","https-routes","name"].includes(segments[2]))
+    return {kind:"config-detail",projectId,screen:segments[2] as "compose"|"definitions"|"webhooks"|"https-routes"|"name"};
   if(segments.length===3 && segments[1]==="services" && isContainerId(segments[2]))
     return {kind:"service-logs",projectId,containerId:segments[2]};
   if(segments.length===4 && segments[1]==="jobs" && segments[2]==="run" &&

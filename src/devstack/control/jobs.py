@@ -153,6 +153,11 @@ class JobSupervisor:
             if not all(isinstance(arg, str) and arg for arg in argv):
                 raise JobError("Invalid worker command")
             with self.database.transaction() as con:
+                if kind == "compose" and con.execute(
+                    "SELECT 1 FROM application_route_leases a JOIN webhook_leases l ON l.id=a.lease "
+                    "WHERE l.project_id=? AND l.started_ns>? LIMIT 1",
+                    (identifier, time.time_ns() - 12_000_000_000)).fetchone():
+                    raise JobError("Application ingress requests are active; retry after they finish")
                 busy = con.execute(
                     "SELECT kind FROM jobs WHERE status IN "
                     "('queued','running','cancelling')"

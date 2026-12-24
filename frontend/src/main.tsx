@@ -13,6 +13,7 @@ import { ServicesScreen, ServiceLogsScreen } from "./features/workloads/ServiceS
 import { ApplicationsScreen } from "./features/workloads/ApplicationScreens";
 import { JobsScreen, JobDetail, JobLogs, RunJob } from "./features/workloads/JobScreens";
 import { ConfigurationHome, ComposeEditor, DefinitionsEditor, ProjectNameEditor } from "./features/configuration/ProjectConfiguration";
+import { HTTPSRouteEditor } from "./features/configuration/HTTPSRouteEditor";
 import { WebhookEditor } from "./features/configuration/WebhookEditor";
 import { AdministrationHome, GitHubSSHScreen, UpdatesScreen } from "./features/configuration/Administration";
 import { MCPConnectionsScreen } from "./features/configuration/MCPConnections";
@@ -80,6 +81,7 @@ function DevStackApp() {
   if(route.kind==="config-detail"){
     if(route.screen==="compose")return <ComposeEditor key={id} id={id} runtime={current} navigation={navigation}/>;
     if(route.screen==="definitions")return <DefinitionsEditor key={id} id={id} runtime={current} navigation={navigation}/>;
+    if(route.screen==="https-routes")return <HTTPSRouteEditor key={id} id={id} navigation={navigation}/>;
     if(route.screen==="webhooks")return <WebhookEditor key={id} id={id} navigation={navigation}/>;
     return <ProjectNameEditor key={id} id={id} runtime={current} navigation={navigation}/>;
   }

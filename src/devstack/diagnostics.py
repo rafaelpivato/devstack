@@ -12,12 +12,18 @@ import time
 
 SOURCES = frozenset({"controller", "web", "updater"})
 CODES = frozenset({
+    "application-ingress-configured", "application-ingress-revoked",
+    "application-ingress-admitted", "application-ingress-inactive",
+    "application-ingress-not-found", "application-ingress-target-rejected",
+    "application-ingress-completed", "application-ingress-failed", "application-ingress-cancelled",
     "controller-started", "controller-stopping", "controller-action", "controller-error",
     "runtime-request", "runtime-reconcile", "project-create", "project-import",
     "repository-update", "repository-add", "repository-bulk-update", "repository-branch",
     "compose-operation", "job-submit",
     "web-started", "web-error", "web-update-check", "web-update-check-failed",
     "web-update-request", "web-update-rejected",
+    "web-mcp-enable-private-apps-requested", "web-mcp-disable-private-apps-requested",
+    "web-mcp-enable-public-apps-requested", "web-mcp-disable-public-apps-requested",
     "web-mcp-enable-requested", "web-mcp-disable-requested", "web-mcp-request-failed",
 })
 LEVELS = frozenset({"info", "warning", "error"})

@@ -1,4 +1,4 @@
-"""Shared unprivileged public HTTP ingress for MCP and project webhooks.
+"""Shared unprivileged public HTTP ingress for MCP, webhooks and opt-in apps.
 
 Tailscale Funnel proxies public HTTPS 443 to loopback 8768. This application
 is NOT the private admin Web app and has no Docker or admin IPC access.
@@ -46,6 +46,12 @@ class IngressRejected(Exception):
 def ingress_call(op: str, **fields) -> dict:
     """Only admit/release. Cannot send arbitrary admin controller operations."""
     if op == "admit" and set(fields) == {"project_id", "route"}:
+        payload = {"op": op, **fields}
+    elif op == "application_admit" and set(fields) == {"project_slug", "route", "public"}:
+        payload = {"op": op, **fields}
+    elif op == "application_renew" and set(fields) == {"lease"}:
+        payload = {"op": op, **fields}
+    elif op == "application_finish" and set(fields) == {"lease", "outcome"}:
         payload = {"op": op, **fields}
     elif op in ("release", "renew") and set(fields) == {"lease"}:
         payload = {"op": op, **fields}
@@ -173,6 +179,7 @@ async def health(_request: Request) -> Response:
 
 def create_app(hostname: str = "", *, mcp_enabled: bool = True,
                webhooks_enabled: bool = True,
+               applications_enabled: bool = False,
                auth_store: OAuthStore | None = None) -> Starlette:
     # Empty hostname may occur only in old tests or a misconfigured host.
     # Without a canonical pinned public FQDN, do not publish MCP.
@@ -188,6 +195,9 @@ def create_app(hostname: str = "", *, mcp_enabled: bool = True,
     routes = [Route("/healthz", health, methods=["GET"])]
     if webhooks_enabled:
         routes.append(Route("/hooks/{project}/{route}", webhook, methods=["POST"]))
+    if applications_enabled and hostname:
+        from devstack.application_proxy import routes as application_routes
+        routes.extend(application_routes(hostname, True, ingress_call))
     if mcp is not None:
         routes.extend(auth_routes(hostname, store))
         routes.append(Mount("/", app=ProtectedMCP(
@@ -213,7 +223,8 @@ def main() -> None:
     import uvicorn
     uvicorn.run(create_app(hostname,
                            mcp_enabled=os.getenv("DEVSTACK_PUBLIC_MCP", "0") == "1",
-                           webhooks_enabled=os.getenv("DEVSTACK_PUBLIC_WEBHOOKS", "0") == "1"),
+                           webhooks_enabled=os.getenv("DEVSTACK_PUBLIC_WEBHOOKS", "0") == "1",
+                           applications_enabled=os.getenv("DEVSTACK_PUBLIC_APPLICATIONS", "0") == "1"),
                 host="127.0.0.1", port=args.port,
                 access_log=False)
 
