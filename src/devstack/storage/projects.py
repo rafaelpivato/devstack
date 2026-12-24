@@ -10,6 +10,7 @@ from devstack.domain.models import (
     Project, Repository, project_id, slug, display_name, repo_name, repo_path,
 )
 from .database import Database
+from .application_routes import upsert_route
 
 
 class ProjectNotFound(LookupError):
@@ -131,6 +132,7 @@ class ProjectRegistry:
         self, identifier: str, project_slug: str, name: str,
         repository_name: str, clone_url: str, branch: str, subdirectory: str,
         applications: tuple, tasks: tuple, *, extra_repositories: tuple = (),
+        https_routes: tuple = (),
     ) -> Project:
         """Atomically reserve metadata before publishing an imported workspace.
 
@@ -187,6 +189,9 @@ class ProjectRegistry:
                         " VALUES(?,?,?,?,?)",
                         (entry.id, app.name, app.service, app.port, app.url),
                     )
+                for route in https_routes:
+                    upsert_route(con, entry.id, route.name, route.service, route.port,
+                                 route.public, route.body_limit, route.timeout)
                 for task in tasks:
                     con.execute(
                         "INSERT INTO tasks"
@@ -228,6 +233,7 @@ class ProjectRegistry:
             if row is None or row["status"] != "pending":
                 raise ProjectConflict("Cannot abort a published or unknown project")
             con.execute("DELETE FROM project_sources WHERE project_id=?", (identifier,))
+            con.execute("DELETE FROM application_routes WHERE project_id=?", (identifier,))
             con.execute("DELETE FROM applications WHERE project_id=?", (identifier,))
             con.execute("DELETE FROM tasks WHERE project_id=?", (identifier,))
             con.execute("DELETE FROM repositories WHERE project_id=?", (identifier,))

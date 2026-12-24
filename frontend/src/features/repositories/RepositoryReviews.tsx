@@ -120,8 +120,9 @@ export function SourceReview({id,runtime,navigation}:{id:string;runtime:RuntimeS
               setSelected(old=>e.target.checked?[...old,row.id]:old.filter(v=>v!==row.id));
               if(!e.target.checked)setOverwrites(old=>old.filter(v=>v!==row.id));
             }}/>
-          <span><strong>{row.name}</strong><small className="block-muted">{row.kind} · {row.action}
-            {!row.selectable?" · unavailable":row.locally_modified?" · locally modified":""}</small></span>
+          <span><strong>{row.name}</strong><small className="block-muted">{row.kind==="https_route"?"HTTPS route":row.kind} · {row.action}
+            {!row.selectable?" · unavailable":row.locally_modified?" · locally modified":""}</small>
+          {row.kind==="https_route"&&row.service&&<small className="block-muted">{row.service}:{row.port} · {row.public?"Public opt-in":"Private only"}</small>}</span>
         </label>
         {row.locally_modified&&selected.includes(row.id)&&<label className="confirm-label">
           <input type="checkbox" checked={overwrites.includes(row.id)} onChange={e=>

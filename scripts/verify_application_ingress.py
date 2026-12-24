@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx
 from starlette.applications import Starlette
 from devstack.application_proxy import routes
+from devstack.adapters.github import GitHubCheckout
 from devstack.control.daemon import Controller
 from devstack.control.ingress_ipc import IngressControlServer
 from devstack.projects.workspaces import WorkspaceStore
@@ -47,23 +48,49 @@ ThreadingHTTPServer(('0.0.0.0',8000), Handler).serve_forever()
 """
 
 
+class FixtureGitHub:
+    """Stage a local synthetic checkout through the real project importer."""
+
+    def __init__(self, public):
+        self.public = public
+
+    def clone_and_resolve(self, url, destination):
+        destination.mkdir()
+        source = destination / ".devstack"
+        source.mkdir()
+        (source / "project.toml").write_text(
+            '[[https_routes]]\nname="media"\nservice="web"\nport=8000\n'
+            f'public={str(self.public).lower()}\nbody_limit=2097152\ntimeout=60\n')
+        (source / "compose.yaml").write_text(json.dumps({"services":{"web":{
+            "image":"python:3.12-alpine", "command":["python","-c",APP],
+            "expose":["8000"], "healthcheck":{
+                "test":["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"],
+                "interval":"1s","timeout":"3s","retries":15
+            }}}}))
+        return GitHubCheckout(url, "fixture", "main", "", destination)
+
+
 def main():
     with tempfile.TemporaryDirectory() as location:
         root = Path(location)
         workspaces = WorkspaceStore(root/"workspaces")
         ctl = Controller(Database(root/"state"/"control.db"), workspaces)
-        a = ctl.provisioner.create_empty("alpha", "Alpha")
-        b = ctl.provisioner.create_empty("beta", "Beta")
-        for p in (a,b):
-            compose = workspaces.path(p.id)/"managed"/"compose.yaml"
-            # JSON is also valid YAML; keep the synthetic server self-contained.
-            compose.write_text(json.dumps({"services":{"web":{
-                "image":"python:3.12-alpine", "command":["python","-c",APP],
-                "expose":["8000"], "healthcheck":{
-                    "test":["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"],
-                    "interval":"1s","timeout":"3s","retries":15
-                }}}}))
-            ctl.application_routes.configure(p.id,"media","web",8000,p.id==b.id,2*1024*1024,60)
+        url = "https://github.com/example/fixture"
+        ctl.provisioner.github = FixtureGitHub(False)
+        a = ctl.provisioner.import_github(url, "alpha", "Alpha")
+        b = ctl.provisioner.import_github(url, "beta", "Beta")
+        # The declared routes already exist without manual configuration.
+        assert len(ctl.application_routes.list(a.id)["routes"]) == 1
+        assert not ctl.application_routes.list(a.id)["routes"][0]["public"]
+        # Give B public access using the same source review workflow as
+        # other project settings, not a special HTTPS approval.
+        source = ctl.provisioner.source_directory(b.id) / "project.toml"
+        source.write_text(source.read_text().replace("public=false", "public=true"))
+        ctl.coordinator.reconcile()
+        review = ctl.source_review.review(b.id)
+        assert [row["id"] for row in review["changes"]] == ["https_route:media"]
+        ctl.source_review.apply(b.id, review["revision"], ["https_route:media"], [])
+        assert ctl.application_routes.list(b.id)["routes"][0]["public"]
         socket_path = root/"ingress.sock"
         with IngressControlServer(socket_path,ctl.ingress,group="",application_routes=ctl.application_routes) as server:
             thread=threading.Thread(target=server.serve_forever,daemon=True)

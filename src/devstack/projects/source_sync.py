@@ -5,6 +5,7 @@ definitions and managed Compose remain authoritative. No Git commands, Docker
 actions, writes or implicit project switching occur during review.
 """
 import base64
+from dataclasses import asdict
 import hashlib
 import json
 import os
@@ -14,7 +15,9 @@ import tempfile
 import time
 
 from devstack.domain.models import project_id
-from devstack.projects.manifest import ManifestError, _apps, _tasks, parse_template
+from devstack.application_paths import application_slug, MAX_ROUTES
+from devstack.projects.manifest import ManifestError, _project, _tasks, parse_template
+from devstack.storage.application_routes import read_routes, upsert_route
 
 
 class SourceReviewInvalid(ValueError):
@@ -66,6 +69,11 @@ class SourceReviewService:
             raise SourceReviewInvalid("Invalid source baseline")
         return file.read_bytes()
 
+    def _routes(self, identifier: str) -> list[dict]:
+        with self.registry.database.transaction() as con:
+            rows = read_routes(con, identifier)
+        return [{"name": row.pop("route"), **row} for row in rows]
+
     @staticmethod
     def _items(kind: str, incoming: list[dict], original: list[dict],
                local: list[dict]) -> list[dict]:
@@ -106,6 +114,8 @@ class SourceReviewService:
             rows.append("[[" + kind + "]]")
             if kind == "applications":
                 keys = ("name", "url") if "url" in data else ("name", "service", "port")
+            elif kind == "https_routes":
+                keys = ("name", "service", "port", "public", "body_limit", "timeout")
             else:
                 keys = ("name", "service", "mode", "image", "network", "command")
             for key in keys:
@@ -123,10 +133,20 @@ class SourceReviewService:
         blob = ("\n".join(rows) + "\n").encode("utf-8") if rows else (
             kind + "=[]\n"
         ).encode("utf-8")
-        if kind == "applications":
-            _apps(blob)
+        if kind in ("applications", "https_routes"):
+            _project(blob)
         else:
             _tasks(blob)
+        return blob
+
+    @classmethod
+    def _render_project(cls, apps, routes) -> bytes:
+        # A selected application edit must preserve every route, and vice
+        # versa. Empty array keys cannot be written after an array-of-tables.
+        blob = cls._render("applications", apps)
+        if routes:
+            blob += cls._render("https_routes", routes)
+        _project(blob)
         return blob
 
     def _compose_check(self, identifier: str, data: bytes) -> None:
@@ -230,7 +250,7 @@ class SourceReviewService:
         project_id(identifier)
         if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
             raise SourceReviewInvalid("Invalid review revision")
-        if (not isinstance(selected, list) or not 1 <= len(selected) <= 80
+        if (not isinstance(selected, list) or not 1 <= len(selected) <= 71 + MAX_ROUTES
                 or any(not isinstance(item, str) or len(item) > 160 for item in selected)
                 or len(set(selected)) != len(selected)):
             raise SourceReviewInvalid("Select unique source changes")
@@ -255,9 +275,9 @@ class SourceReviewService:
             source = self.provisioner.source_directory(identifier)
             template = parse_template(source.parent)
             settings = self.configuration.settings(identifier)
-            baseline_apps = {row["name"]: row for row in
-                             [_application(item) for item in
-                              _apps(self._baseline(identifier, "project.toml"))]}
+            original_apps, original_routes = _project(self._baseline(identifier, "project.toml"))
+            baseline_apps = {item.name: _application(item) for item in original_apps}
+            baseline_routes = {item.name: asdict(item) for item in original_routes}
             baseline_tasks_raw = self._baseline(identifier, "tasks.toml")
             baseline_tasks = {row["name"]: row for row in (
                 [_task(item) for item in _tasks(baseline_tasks_raw)]
@@ -265,12 +285,14 @@ class SourceReviewService:
             )}
             source_apps = {row["name"]: row for row in
                            [_application(item) for item in template.applications]}
+            source_routes = {item.name: asdict(item) for item in template.https_routes}
             source_tasks = {row["name"]: row for row in
                             [_task(item) for item in template.tasks]}
             apps = {row["name"]: row for row in settings["applications"]}
             tasks = {row["name"]: row for row in settings["tasks"]}
-            changed = {"applications": False, "tasks": False, "compose": False}
-            changes_apps, changes_tasks = [], []
+            routes = {row["name"]: row for row in self._routes(identifier)}
+            changed = {"applications": False, "https_routes": False, "tasks": False, "compose": False}
+            changes_apps, changes_tasks, changes_routes = [], [], []
             files = {}
             for item in selected:
                 if item.startswith("application:"):
@@ -280,6 +302,17 @@ class SourceReviewService:
                     baseline_apps[name] = row
                     changes_apps.append(row)
                     changed["applications"] = True
+                elif item.startswith("https_route:"):
+                    try:
+                        application_slug(self.registry.get(identifier).slug)
+                    except ValueError as exc:
+                        raise SourceReviewInvalid(str(exc)) from exc
+                    name = item[len("https_route:"):]
+                    row = source_routes[name]
+                    routes[name] = row
+                    baseline_routes[name] = row
+                    changes_routes.append(row)
+                    changed["https_routes"] = True
                 elif item.startswith("task:"):
                     name = item[len("task:"):]
                     row = source_tasks[name]
@@ -295,11 +328,9 @@ class SourceReviewService:
                     changed["compose"] = True
                 else:
                     raise SourceReviewInvalid("Invalid change identity")
-            if changed["applications"]:
-                files["managed/project.toml"] = self._render("applications", apps)
-                files["baseline/project.toml"] = self._render(
-                    "applications", baseline_apps,
-                )
+            if changed["applications"] or changed["https_routes"]:
+                files["managed/project.toml"] = self._render_project(apps, routes)
+                files["baseline/project.toml"] = self._render_project(baseline_apps, baseline_routes)
             if changed["tasks"]:
                 files["managed/tasks.toml"] = self._render("tasks", tasks)
                 files["baseline/tasks.toml"] = self._render("tasks", baseline_tasks)
@@ -330,6 +361,9 @@ class SourceReviewService:
                         (identifier, row["name"], row.get("service", ""),
                          row.get("port"), row.get("url")),
                     )
+                for row in changes_routes:
+                    upsert_route(con, identifier, row["name"], row["service"], row["port"],
+                                 row["public"], row["body_limit"], row["timeout"])
                 for row in changes_tasks:
                     con.execute(
                         "DELETE FROM tasks WHERE project_id=? AND name=?",
@@ -367,7 +401,9 @@ class SourceReviewService:
         if baselines["project.toml"] is None:
             raise SourceReviewInvalid("Imported project has no source baseline")
         try:
-            original_apps = [_application(item) for item in _apps(baselines["project.toml"])]
+            baseline_apps, baseline_routes = _project(baselines["project.toml"])
+            original_apps = [_application(item) for item in baseline_apps]
+            original_routes = [asdict(item) for item in baseline_routes]
             original_tasks = ([_task(item) for item in _tasks(baselines["tasks.toml"])]
                               if baselines["tasks.toml"] is not None else [])
         except (ManifestError, UnicodeError) as exc:
@@ -378,6 +414,15 @@ class SourceReviewService:
         tasks = [_task(item) for item in template.tasks]
         result = self._items("application", apps, original_apps, settings["applications"])
         result += self._items("task", tasks, original_tasks, settings["tasks"])
+        managed_routes = self._routes(identifier)
+        incoming_routes = [asdict(item) for item in template.https_routes]
+        route_changes = self._items("https_route", incoming_routes, original_routes, managed_routes)
+        incoming_by_name = {row["name"]: row for row in incoming_routes}
+        for change in route_changes:
+            target = incoming_by_name.get(change["name"])
+            if target is not None:
+                change.update({key: target[key] for key in ("service", "port", "public")})
+        result += route_changes
 
         new_compose = template.managed_files.get("compose.yaml")
         old_compose = baselines["compose.yaml"]
@@ -407,7 +452,7 @@ class SourceReviewService:
                        for key, value in template.managed_files.items()},
             "baseline": {key: value.hex() if value is not None else None
                          for key, value in baselines.items()},
-            "managed": {"settings": settings, "compose": compose},
+            "managed": {"settings": settings, "compose": compose, "https_routes": managed_routes},
         }
         revision = hashlib.sha256(json.dumps(
             material, sort_keys=True, separators=(",", ":"),

@@ -31,7 +31,7 @@ export function HTTPSRouteEditor({id,navigation}:{id:string;navigation:Navigator
   };
   const status=network.kind==="ready"?network.data:null;
   return <ConfigShell title="HTTPS application routes" id={id} navigation={navigation}>
-    <Notice title="Registered project endpoints">Routes only resolve while this project is active. Declare the TCP port in Compose using expose or ports. The proxy removes the project/route prefix before forwarding. Configure the external base URL if the app generates links or OAuth metadata. Only publish trusted apps with their own authentication.</Notice>
+    <Notice title="Registered project endpoints">Routes imported from project.toml can be customized here. Routes only resolve while this project is active. Declare the TCP port in Compose using expose or ports. The proxy removes the project/route prefix before forwarding. Configure the external base URL if the app generates links or OAuth metadata. Only publish trusted apps with their own authentication.</Notice>
     <div className="section-head">HTTPS ingress (workstation-wide)</div>
     {network.kind==="loading"&&<Skeleton/>}
     {network.kind==="error"&&<Notice title="Network status unavailable" role="alert">{network.error.message}</Notice>}

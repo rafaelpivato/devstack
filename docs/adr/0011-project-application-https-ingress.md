@@ -27,6 +27,20 @@ revocation or switch. Compose maintenance cannot race admitted application
 requests. The proxy sends only HTTP to the validated address, does not follow
 redirects or use ambient HTTP proxies; no payload crosses controller IPC.
 
+
+HTTPS routes are an optional `[[https_routes]]` collection in the existing
+`.devstack/project.toml` source manifest. The importer validates and stages
+route registrations in the same pending project transaction as other
+definitions; it does not start Compose or enable either HTTPS transport.
+The Web editor remains an alternative source of managed values. Ordinary
+three-way source review includes named HTTPS changes and their visibility,
+uses the existing selective apply/local-overwrite semantics, and commits
+route changes with the existing durable baseline/managed publication journal.
+No HTTPS-specific approval is required on initial import. Declare only
+trusted public endpoints: activation with the global public transport
+already enabled can make them reachable. Admission still independently
+validates the resolved Compose service and TCP port.
+
 Use async request and response streaming, finite deadlines and configurable
 request byte limits. Strip the external /project-slug/route prefix (bare
 route maps to /); preserve the remaining raw path, query, HTTP methods,
@@ -66,3 +80,5 @@ bounded streaming, header filtering, Range and scoped OAuth metadata, exact
 Tailscale topology and existing regressions. Real Ubuntu/Docker/Tailscale
 and external Fita ChatGPT MCP tests remain release acceptance requirements;
 configuration and loopback success are not evidence of internet reachability.
+The Docker smoke fixture imports HTTPS routes and applies a declarative
+source change before exercising real generation-bound traffic.

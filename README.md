@@ -46,6 +46,8 @@ staged before the project becomes visible. See [declarative repository imports](
 
 Create or import projects from GitHub, register multiple repositories per project, inspect repository status, safely update them individually or in a single background batch, and preview/confirm per-repository or project-wide Git branch switches. If a requested branch does not exist in a repository, switching falls back to that repository's **verified remote default branch**; unsafe local changes are never discarded.
 
+Declare optional application HTTPS routes in `.devstack/project.toml`, import them with the project, and customize or selectively synchronize them in the Web console. See [HTTPS ingress](docs/releases/v0.7.19.md).
+
 Configure each repository's optional service reactions (None / Restart / Redeploy), manually restart or redeploy individual services without switching projects, and maintain a project's Compose files, applications and saved tasks; review/selectively apply managed `.devstack/` source configuration; activate/deactivate/switch the runtime. See service/container state, health, bounded logs and private Tailscale links on mobile. Queue independent background container commands with history and cancellation.
 
 Check for published stable DevStack releases or request **Update now** through a restricted systemd marker handoff. The independent root-owned updater validates an inactive healthy controller, installs verified release tags and rolls back a failed deployment. The periodic timer is unchanged.

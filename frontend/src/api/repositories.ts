@@ -31,7 +31,7 @@ export interface BranchPreview {project_id:string;requested_branch:string;reposi
   entries:BranchEntry[];ready:boolean;revision:string}
 export interface BranchApplyResult {project_id:string;requested_branch:string;complete:boolean;
   results:{repository_id:string;name:string;target_branch:string;fallback:boolean;status:string;head?:string}[]}
-export interface SourceChange {id:string;kind:string;name:string;action:string;locally_modified:boolean;selectable:boolean}
+export interface SourceChange {id:string;kind:string;name:string;action:string;locally_modified:boolean;selectable:boolean;service?:string;port?:number;public?:boolean}
 export interface SourceReviewResult {project_id:string;source_repository_id:string;revision:string;changes:SourceChange[]}
 export interface SourceApplyResult {project_id:string;applied:string[];review:SourceReviewResult}
 export interface RepositoryAddReceipt {id:string;project_id:string;repo_id:string|null;name:string;

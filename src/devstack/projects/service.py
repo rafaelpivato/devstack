@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from devstack.adapters.github import GitHubSource
 from devstack.domain.models import display_name, slug, repo_path, project_id
+from devstack.application_paths import application_slug
 from devstack.storage.projects import ProjectConflict, ProjectRegistry
 from .manifest import ManifestError, parse_template
 from .workspaces import WorkspaceError, WorkspaceStore
@@ -76,6 +77,11 @@ class ProjectProvisioner:
                     or not checkout.manifest_dir.resolve().is_relative_to(checkout_path.resolve())):
                 raise ProjectProvisionError("Manifest path escapes the checkout")
             template = parse_template(checkout.manifest_dir)
+            if template.https_routes:
+                try:
+                    application_slug(project_slug)
+                except ValueError as exc:
+                    raise ManifestError(str(exc)) from exc
             # Stage the complete repository set before publishing a project.
             # An unsuccessful clone never leaves a visible partial project.
             declared_urls = {checkout.clone_url}
@@ -90,7 +96,7 @@ class ProjectProvisioner:
                 identifier, project_slug, name, parsed.repository,
                 parsed.clone_url, checkout.branch, checkout.subdirectory,
                 template.applications, template.tasks,
-                extra_repositories=template.repositories,
+                extra_repositories=template.repositories, https_routes=template.https_routes,
             )
             reserved = True
             self._publish(identifier)

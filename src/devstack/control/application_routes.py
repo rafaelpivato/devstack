@@ -4,8 +4,11 @@ import time
 from uuid import uuid4
 
 from devstack.domain.models import project_id
-from devstack.application_paths import application_slug
-from .ingress import _ROUTE, _SERVICE, WebhookInvalid, WebhookInactive, WebhookNotFound
+from devstack.application_paths import (
+    application_slug, validate_route_settings, ROUTE_NAME, MAX_ROUTES,
+)
+from devstack.storage.application_routes import read_routes, upsert_route
+from .ingress import WebhookInvalid, WebhookInactive, WebhookNotFound
 
 
 class ApplicationRoutes:
@@ -28,21 +31,15 @@ class ApplicationRoutes:
         state = self.coordinator.status()
         active = state["phase"] == "active" and state["project_id"] == identifier
         with self.database.transaction() as con:
-            rows = con.execute(
-                "SELECT route,service,port,public,body_limit,timeout FROM application_routes "
-                "WHERE project_id=? ORDER BY route", (identifier,)).fetchall()
-        return {"active": active, "project_slug": entry.slug, "routes": [
-            {**dict(row), "public": bool(row["public"])} for row in rows]}
+            rows = read_routes(con, identifier)
+        return {"active": active, "project_slug": entry.slug, "routes": rows}
 
     def configure(self, identifier, route, service, port, public, body_limit, timeout):
         project_id(identifier)
-        if (not isinstance(route, str) or not _ROUTE.fullmatch(route)
-                or not isinstance(service, str) or not _SERVICE.fullmatch(service)
-                or type(port) is not int or not 1 <= port <= 65535
-                or type(public) is not bool
-                or type(body_limit) is not int or not 1 <= body_limit <= 2 * 1024**3
-                or type(timeout) is not int or not 5 <= timeout <= 3600):
-            raise WebhookInvalid("Invalid application route settings")
+        try:
+            validate_route_settings(route, service, port, public, body_limit, timeout)
+        except ValueError as exc:
+            raise WebhookInvalid(str(exc)) from exc
         with self.coordinator.locked():
             entry = self.registry.get(identifier)
             try:
@@ -54,22 +51,16 @@ class ApplicationRoutes:
                 count = con.execute(
                     "SELECT COUNT(*) FROM application_routes WHERE project_id=? AND route<>?",
                     (identifier, route)).fetchone()[0]
-                if count >= 30:
+                if count >= MAX_ROUTES:
                     raise WebhookInvalid("Maximum 30 application routes per project")
-                con.execute(
-                    "INSERT INTO application_routes(project_id,route,service,port,public,"
-                    "body_limit,timeout,revision) VALUES(?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(project_id,route) DO UPDATE SET service=excluded.service,"
-                    "port=excluded.port,public=excluded.public,body_limit=excluded.body_limit,"
-                    "timeout=excluded.timeout,revision=excluded.revision",
-                    (identifier, route, service, port, public, body_limit, timeout, uuid4().hex))
+                upsert_route(con, identifier, route, service, port, public, body_limit, timeout)
         self._event("configured")
         return {"route": route, "service": service, "port": port, "public": public,
                 "body_limit": body_limit, "timeout": timeout}
 
     def remove(self, identifier, route):
         project_id(identifier)
-        if not isinstance(route, str) or not _ROUTE.fullmatch(route):
+        if not isinstance(route, str) or not ROUTE_NAME.fullmatch(route):
             raise WebhookNotFound("Unknown application route")
         with self.coordinator.locked():
             self.registry.get(identifier)
@@ -94,7 +85,7 @@ class ApplicationRoutes:
             application_slug(project_slug)
         except ValueError as exc:
             raise WebhookNotFound("Unknown application project") from exc
-        if not isinstance(route, str) or not _ROUTE.fullmatch(route) or type(public) is not bool:
+        if not isinstance(route, str) or not ROUTE_NAME.fullmatch(route) or type(public) is not bool:
             raise WebhookNotFound("Unknown application route")
         with self.coordinator.locked():
             identifier = self.registry.get_by_slug(project_slug).id
