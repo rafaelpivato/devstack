@@ -557,10 +557,14 @@ class DockerBackend:
 
     def application_target(self, identifier: str, generation: str, service: str, port: int):
         self.validate_application_port(identifier, service, port)
-        return self.webhook_target(identifier, generation, service, required_port=port)
+        # Resolved Compose expose/ports entries are authoritative. Docker
+        # Engine need not repeat Compose expose in Config.ExposedPorts.
+        # Independently verify container project, service, generation and
+        # private default-network ownership at every admission.
+        return self.webhook_target(identifier, generation, service)
 
     def webhook_target(self, identifier: str, generation: str,
-                       service: str, *, required_port=None) -> str:
+                       service: str) -> str:
         """Return verified private IPv4 of exactly one active Compose service.
 
         Never accept client-supplied addresses: the target must be obtained
@@ -588,9 +592,6 @@ class DockerBackend:
                 or labels.get("devstack.generation") != generation
                 or not record.get("State", {}).get("Running")):
             raise DockerControlError("Webhook service ownership could not be verified")
-        if required_port is not None and f"{required_port}/tcp" not in (
-                record.get("Config", {}).get("ExposedPorts") or {}):
-            raise DockerControlError("Running application does not expose the declared TCP port")
         networks = record.get("NetworkSettings", {}).get("Networks", {})
         matches = []
         for net_name, details in networks.items():
